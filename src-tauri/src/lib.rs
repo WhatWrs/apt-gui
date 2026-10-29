@@ -1,57 +1,58 @@
+pub mod apt_backend;
+pub mod backend;
+use backend::Backend;
+pub mod commands;
+pub mod index;
+pub mod model;
 pub mod parser;
 
 use serde::Serialize;
 
-/// 返回给前端的包摘要（对应 DATA-01 PackageEntry 的子集，走 IPC）
+/// M0 性能原型用的包摘要（保持与 PerfBench.tsx 前端兼容）
 #[derive(Serialize)]
 pub struct PackageSummary {
     pub name: String,
     pub version: String,
-    pub status: &'static str,
+    pub status: String,
     pub size_kb: u64,
     pub section: String,
 }
 
-/// M0-3 性能原型：读取真实 Debian main 索引，返回全部包数据给前端
+/// M0-3 性能原型：读取真实包数据返回给前端虚拟滚动测量
 ///
-/// 路径硬编码指向本机真实索引，供前端虚拟滚动性能测量。
-/// 若文件不存在，则回退生成等量的合成数据保证测量可进行。
+/// 从构建好的只读索引取全部包。若索引构建失败（如文件缺失），
+/// 回退生成 60,000 条合成数据保证测量可进行。
+/// 生成合成包数据（M0 性能原型回退路径）
+fn synthetic(n: usize) -> Vec<PackageSummary> {
+    (0..n)
+        .map(|i| PackageSummary {
+            name: format!("synthetic-package-{i}"),
+            version: "1.0.0".into(),
+            status: "available".into(),
+            size_kb: (i % 1000) as u64,
+            section: "misc".into(),
+        })
+        .collect()
+}
+
 #[tauri::command]
-fn list_packages() -> Vec<PackageSummary> {
-    let candidates = [
-        "/var/lib/apt/lists/mirrors.ustc.edu.cn_debian_dists_trixie_main_binary-amd64_Packages",
-        "/var/lib/apt/lists/*_Packages",
-    ];
-    let mut content = String::new();
-    for p in candidates {
-        if p.contains('*') {
-            continue; // 通配符需 glob，本原型不展开
-        }
-        if let Ok(c) = std::fs::read_to_string(p) {
-            content = c;
-            break;
-        }
-    }
+fn list_packages(state: tauri::State<apt_backend::AptBackend>) -> Vec<PackageSummary> {
+    // 取全量列表（query 空 = 全部，view=all，offset 0，limit 6 万）
+    let page = match state.search_packages("", backend::ViewFilter::All, 0, 60_000) {
+        Ok(p) if !p.items.is_empty() => p,
+        _ => return synthetic(60_000),
+    };
 
-    if content.is_empty() {
-        // 回退：生成 60,000 条合成数据，保证前端测量可进行
-        return (0..60_000)
-            .map(|i| PackageSummary {
-                name: format!("synthetic-package-{i}"),
-                version: "1.0.0".into(),
-                status: "available",
-                size_kb: i % 1000,
-                section: "misc".into(),
-            })
-            .collect();
-    }
-
-    parser::parse_index(&content)
+    page.items
         .into_iter()
         .map(|e| PackageSummary {
             name: e.name,
             version: e.version,
-            status: e.status,
+            status: match e.status {
+                model::PackageStatus::Installed => "installed".into(),
+                model::PackageStatus::Upgradable => "upgradable".into(),
+                model::PackageStatus::Available => "available".into(),
+            },
             size_kb: e.size,
             section: e.section,
         })
@@ -79,7 +80,17 @@ fn greet(name: &str) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![greet, list_packages, save_perf])
+        .manage(
+            apt_backend::AptBackend::new()
+                .expect("apt 后端初始化失败：无法读取 dpkg status 或 apt lists"),
+        )
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            list_packages,
+            save_perf,
+            commands::search_packages,
+            commands::get_package_detail
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
