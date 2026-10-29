@@ -140,8 +140,14 @@ export default function App() {
   };
 
   // 发起变更预览（resolve_changes，不改系统）——针对选中的包
-  const startPreview = async (op: TxnOp) => {
+  //
+  // 关键：打开弹窗（setPreview）与后台计算（resolveChanges）必须**解耦**。
+  // 若放在同一个 async 函数里 await 之前，React 18 自动批处理会把 setState
+  // 延迟到 await（apt 计算 2 秒）resolve 后才统一提交，导致"2 秒后才弹窗"。
+  // 这里先同步 setPreview 立即开弹窗，再用 void 启动后台计算。
+  const startPreview = (op: TxnOp) => {
     if (!selected) return;
+    const pkgName = selected.name;
     // 操作标签：upgradable 状态点安装按钮实为"升级"
     const label =
       op === "remove"
@@ -154,18 +160,21 @@ export default function App() {
     setPreviewLoading(true);
     setPreviewError(null);
     setResult(null);
-    try {
-      const txn = await resolveChanges(op, [selected.name]);
-      setPreview({ op, label, highRisk: false, txn });
-    } catch (e) {
-      setPreviewError(String(e));
-    } finally {
-      setPreviewLoading(false);
-    }
+
+    void (async () => {
+      try {
+        const txn = await resolveChanges(op, [pkgName]);
+        setPreview({ op, label, highRisk: false, txn });
+      } catch (e) {
+        setPreviewError(String(e));
+      } finally {
+        setPreviewLoading(false);
+      }
+    })();
   };
 
   // M4：发起系统级操作预览（无选中包，空包名=全系统语义）
-  const startSystemOp = async (op: TxnOp) => {
+  const startSystemOp = (op: TxnOp) => {
     const label = txnOpLabel[op];
     const highRisk = op === "dist-upgrade";
     setPreview({ op, label, highRisk, txn: null });
@@ -173,14 +182,17 @@ export default function App() {
     setPreviewLoading(true);
     setPreviewError(null);
     setResult(null);
-    try {
-      const txn = await resolveChanges(op, []);
-      setPreview({ op, label, highRisk, txn });
-    } catch (e) {
-      setPreviewError(String(e));
-    } finally {
-      setPreviewLoading(false);
-    }
+
+    void (async () => {
+      try {
+        const txn = await resolveChanges(op, []);
+        setPreview({ op, label, highRisk, txn });
+      } catch (e) {
+        setPreviewError(String(e));
+      } finally {
+        setPreviewLoading(false);
+      }
+    })();
   };
 
   // M4：刷新包索引（IF-05，逐源反馈）
@@ -575,7 +587,14 @@ export default function App() {
 
           {previewLoading && (
             <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" /> 正在预演依赖关系…
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>
+                正在计算
+                {preview?.label ?? "操作"}
+                {selected ? `「${selected.name}」` : "全部可升级包"}
+                的依赖关系…
+              </span>
+              <span className="text-xs opacity-70">（apt 计算依赖树，通常需数秒）</span>
             </div>
           )}
 

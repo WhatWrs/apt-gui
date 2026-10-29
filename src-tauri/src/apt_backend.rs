@@ -23,6 +23,7 @@ use crate::model::{
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 
 /// apt 后端，持有一个只读索引
+#[derive(Clone)]
 pub struct AptBackend {
     index: Arc<PackageIndex>,
 }

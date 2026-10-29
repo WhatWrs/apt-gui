@@ -85,9 +85,13 @@ fn needs_packages(op: TxnOp) -> bool {
 ///
 /// 参数：op（install/remove/purge/upgrade/dist-upgrade/autoremove）、packages（可为空=全系统）。
 /// clean 豁免预览（无变更集），直接执行。
+///
+/// **必须 async**：`resolve_changes` 会同步 fork apt 子进程（实测 1.5~2s），
+/// 若用同步 `fn`，Tauri 会在主线程执行，阻塞整个 UI——弹窗会等 apt 算完才渲染。
+/// 改成 async + `spawn_blocking`，把阻塞调用放到线程池，UI 即时响应。
 #[tauri::command]
-pub fn resolve_changes(
-    state: State<AptBackend>,
+pub async fn resolve_changes(
+    state: State<'_, AptBackend>,
     op: String,
     packages: Vec<String>,
 ) -> Result<Transaction, String> {
@@ -95,27 +99,36 @@ pub fn resolve_changes(
     if needs_packages(op) && packages.is_empty() {
         return Err("未指定任何包".into());
     }
-    state.resolve_changes(op, &packages)
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.resolve_changes(op, &packages))
+        .await
+        .map_err(|e| format!("预演任务失败: {e}"))?
 }
 
 /// IF-05：刷新包索引（FR-10，逐源返回结果）。
 #[tauri::command]
-pub fn refresh_lists(state: State<AptBackend>) -> Result<Vec<SourceRefresh>, String> {
-    state.refresh_lists()
+pub async fn refresh_lists(state: State<'_, AptBackend>) -> Result<Vec<SourceRefresh>, String> {
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.refresh_lists())
+        .await
+        .map_err(|e| format!("刷新任务失败: {e}"))?
 }
 
 /// IF-04：执行已确认的事务（M3 降权跑通，提权留 M5）
 ///
 /// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）。
 #[tauri::command]
-pub fn apply_transaction(
-    state: State<AptBackend>,
+pub async fn apply_transaction(
+    state: State<'_, AptBackend>,
     txn: Transaction,
 ) -> Result<Transaction, String> {
     if !is_valid_pkg_name(&txn.txn_id) && !txn.txn_id.starts_with("txn-") {
         return Err("非法的事务 id".into());
     }
-    state.apply_transaction(&txn)
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.apply_transaction(&txn))
+        .await
+        .map_err(|e| format!("执行任务失败: {e}"))?
 }
 
 #[cfg(test)]
