@@ -1,6 +1,6 @@
-# Rust / Cargo 编译产物
+# Rust / Cargo 编译产物（应用项目提交 Cargo.lock 以保证可复现构建）
 /target/
-Cargo.lock
+# 注意：作为应用（含 Tauri 二进制），Cargo.lock 应提交，故不忽略
 
 # Node / 前端构建产物
 node_modules/
