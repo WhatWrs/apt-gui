@@ -1,6 +1,13 @@
 // 前端 ↔ Tauri 命令调用封装（对应 MOD-Core IF-01 / IF-02）
 import { invoke } from "@tauri-apps/api/core";
-import type { PackageDetail, PackageEntry, Page, ViewFilter } from "@/types";
+import type {
+  PackageDetail,
+  PackageEntry,
+  Page,
+  Transaction,
+  TxnOp,
+  ViewFilter,
+} from "@/types";
 
 /// IF-01：搜索包（分页）
 export function searchPackages(
@@ -20,4 +27,17 @@ export function searchPackages(
 /// IF-02：获取包详情
 export function getPackageDetail(name: string): Promise<PackageDetail> {
   return invoke<PackageDetail>("get_package_detail", { name });
+}
+
+/// IF-03：预演写操作，返回待确认事务（不改系统）
+export function resolveChanges(
+  op: TxnOp,
+  packages: string[]
+): Promise<Transaction> {
+  return invoke<Transaction>("resolve_changes", { op, packages });
+}
+
+/// IF-04：执行已确认事务（M3 降权跑通）
+export function applyTransaction(txn: Transaction): Promise<Transaction> {
+  return invoke<Transaction>("apply_transaction", { txn });
 }

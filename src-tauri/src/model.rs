@@ -11,7 +11,7 @@
 //! - [`DetailExtensions`]：apt 专有扩展字段容器
 //! - [`Page`]：分页承载（供 IF-01 search_packages 用）
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 包安装状态（发行版中立，对应 DATA-01.status）
 ///
@@ -80,4 +80,126 @@ pub struct Page<T> {
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
+}
+
+// ---------------------------------------------------------------------------
+// M3：事务模型（DATA-03 / DATA-05）
+//
+// 遵循 NFR-10：事务类型对发行版中立，不内嵌 apt 专有字段。
+// `Change.action` 用中立动词（install / remove / purge / upgrade），
+// 由后端翻译为具体包管理器语义。
+// ---------------------------------------------------------------------------
+
+/// 事务操作类型（中立枚举）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxnOp {
+    /// 安装
+    Install,
+    /// 卸载（保留配置）
+    Remove,
+    /// 清除（删除配置，PRD BR-02）
+    Purge,
+}
+
+impl TxnOp {
+    /// 是否为删除类操作（卸载/清除），前端需红色警示
+    pub fn is_removal(&self) -> bool {
+        matches!(self, Self::Remove | Self::Purge)
+    }
+}
+
+impl std::fmt::Display for TxnOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Install => "install",
+            Self::Remove => "remove",
+            Self::Purge => "purge",
+        };
+        write!(f, "{s}")
+    }
+}
+
+/// 事务状态机（DATA-03.state）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxnState {
+    /// 已解析出变更集，等待确认
+    Pending,
+    /// 用户已确认，尚未执行
+    Confirmed,
+    /// 执行中
+    Applied,
+    /// 执行成功
+    Done,
+    /// 执行失败
+    Failed,
+}
+
+/// 单个包的变更（DATA-03.changes[]）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub pkg: String,
+    /// 中立动作：install / remove / purge / upgrade
+    pub action: String,
+    /// 源版本（若适用，否则 None）
+    pub from_ver: Option<String>,
+    /// 目标版本（若适用，否则 None）
+    pub to_ver: Option<String>,
+}
+
+/// 事务对象（DATA-03）
+///
+/// resolve_changes 生成 Pending 态；确认后 apply_transaction 推进状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transaction {
+    pub txn_id: String,
+    /// 变更集：将安装 / 升级 / 删除的包
+    pub changes: Vec<Change>,
+    /// 下载体积（字节，apt 输出 `Need to get` 解析；无则 0）
+    pub download_bytes: u64,
+    /// 磁盘净变化（正=占更多，负=释放，字节）
+    pub net_disk_delta: i64,
+    /// 等效命令（FR-12 同源展示用，M3 可空）
+    pub equivalent_cmd: Option<String>,
+    pub state: TxnState,
+}
+
+impl Transaction {
+    /// 将安装 / 升级的包数（非删除）
+    pub fn install_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.action == "install" || c.action == "upgrade")
+            .count()
+    }
+
+    /// 将删除的包数
+    pub fn remove_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.action == "remove" || c.action == "purge")
+            .count()
+    }
+}
+
+/// 错误载荷（DATA-05，跨 IPC 传递，对齐 DEC-06）
+///
+/// `code` 为中立错误码枚举；`message` 面向用户的简述；`raw_stderr` 附原始输出。
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorPayload {
+    pub code: String,
+    pub message: String,
+    pub raw_stderr: Option<String>,
+}
+
+impl ErrorPayload {
+    /// 便捷构造：仅有 message 的普通错误
+    pub fn msg(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            raw_stderr: None,
+        }
+    }
 }

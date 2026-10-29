@@ -4,10 +4,44 @@
 //! 未来接入第二个后端（如 dnf）时，核心接口改动数必须为 0——
 //! 只需新增一个 `impl Backend` 适配器。
 //!
-//! M1 阶段只交付**只读**能力（IF-01 search / IF-02 get_detail）。
-//! 写能力（resolve/apply）属 M3+，届时再扩展本 trait。
+//! M1 交付只读能力（IF-01 search / IF-02 get_detail）。
+//! M3 扩展写能力（IF-03 resolve / IF-04 apply），见 [`Backend::resolve_changes`]。
+//!
+//! **M3 边界**：`apply_transaction` 本期**不提权**（降权以普通用户 fork apt，
+//! 真实装/卸可能因权限失败，但流程、错误码完整）。提权在 M5 引入。
 
-use crate::model::{PackageDetail, PackageEntry, Page, PackageStatus};
+use crate::model::{PackageDetail, PackageEntry, Page, PackageStatus, Transaction, TxnOp};
+
+/// 包名是否合法（防注入白名单）
+///
+/// apt 包名仅含 `[a-zA-Z0-9+.-]`，且须以字母或数字开头。
+/// 排除空串与纯点串（`.` / `..`）——它们虽含合法字符但不是有效包名。
+///
+/// 供 command 层与 apt_backend 层共用：任何拼进 apt 命令的包名必须先过此关。
+pub fn is_valid_pkg_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    let first_ok = name
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphanumeric())
+        .unwrap_or(false);
+    first_ok
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+}
+
+/// 校验一组包名，返回第一个非法包名
+pub fn validate_pkg_names(packages: &[String]) -> Result<(), String> {
+    for p in packages {
+        if !is_valid_pkg_name(p) {
+            return Err(format!("非法的包名: {p}"));
+        }
+    }
+    Ok(())
+}
 
 /// 列表视图筛选
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,4 +75,17 @@ pub trait Backend: Send + Sync {
 
     /// 由名称取安装状态（内部便捷）
     fn package_status(&self, name: &str) -> PackageStatus;
+
+    /// 预演一次写操作，返回变更集（对应 IF-03 resolve_changes）。
+    ///
+    /// `op` 为中立操作（install/remove/purge），`packages` 为包名列表。
+    /// 后端用 dry-run 预演并解析为 [`Transaction`]（state=pending），**不改系统状态**。
+    fn resolve_changes(&self, op: TxnOp, packages: &[String]) -> Result<Transaction, String>;
+
+    /// 执行一次已确认的事务（对应 IF-04 apply_transaction）。
+    ///
+    /// 入参为 resolve 生成的 [`Transaction`]（含 txn_id 与变更集）。
+    /// M3 降权执行：fork apt 跑真实装/卸（可能权限失败），提权留 M5。
+    /// 成功返回 state=done 的事务，失败返回携带原因的错误。
+    fn apply_transaction(&self, txn: &Transaction) -> Result<Transaction, String>;
 }

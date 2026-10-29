@@ -6,8 +6,8 @@
 use tauri::State;
 
 use crate::apt_backend::AptBackend;
-use crate::backend::{Backend, ViewFilter};
-use crate::model::{PackageDetail, Page, PackageEntry};
+use crate::backend::{is_valid_pkg_name, Backend, ViewFilter};
+use crate::model::{PackageDetail, Page, PackageEntry, Transaction, TxnOp};
 
 /// 前端传入的视图筛选字符串 → ViewFilter 枚举
 fn parse_view_filter(s: &str) -> ViewFilter {
@@ -34,25 +34,6 @@ pub fn search_packages(
     state.search_packages(&query, filter, offset, limit)
 }
 
-/// 包名是否合法（防注入白名单）
-///
-/// apt 包名仅含 `[a-zA-Z0-9+.-]`，且须以字母或数字开头。
-/// 排除空串与纯点串（`.` / `..`）——它们虽含合法字符但不是有效包名。
-fn is_valid_pkg_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    let first_ok = name
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric())
-        .unwrap_or(false);
-    first_ok
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-}
-
 /// IF-02：获取包详情
 #[tauri::command]
 pub fn get_package_detail(
@@ -63,6 +44,60 @@ pub fn get_package_detail(
         return Err("非法的包名".into());
     }
     state.get_package_detail(&name)
+}
+
+/// 生成事务唯一 id（DATA-03.txn_id）
+///
+/// 无需额外依赖：用纳秒时间戳 + 进程号组合，单进程内唯一且可读。
+pub(crate) fn new_txn_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("txn-{}-{}", std::process::id(), nanos)
+}
+
+/// 前端传入的操作字符串 → TxnOp 枚举
+///
+/// 白名单式映射：非法/未知值直接报错，不静默兜底（写操作不可含糊）。
+fn parse_txn_op(s: &str) -> Result<TxnOp, String> {
+    match s {
+        "install" => Ok(TxnOp::Install),
+        "remove" => Ok(TxnOp::Remove),
+        "purge" => Ok(TxnOp::Purge),
+        other => Err(format!("未知的操作类型: {other}")),
+    }
+}
+
+/// IF-03：预演写操作，返回待确认的事务（state=pending，不改系统）
+///
+/// 参数：op（install/remove/purge）、packages（包名列表，可为多包）。
+#[tauri::command]
+pub fn resolve_changes(
+    state: State<AptBackend>,
+    op: String,
+    packages: Vec<String>,
+) -> Result<Transaction, String> {
+    let op = parse_txn_op(&op)?;
+    if packages.is_empty() {
+        return Err("未指定任何包".into());
+    }
+    state.resolve_changes(op, &packages)
+}
+
+/// IF-04：执行已确认的事务（M3 降权跑通，提权留 M5）
+///
+/// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）。
+#[tauri::command]
+pub fn apply_transaction(
+    state: State<AptBackend>,
+    txn: Transaction,
+) -> Result<Transaction, String> {
+    if !is_valid_pkg_name(&txn.txn_id) && !txn.txn_id.starts_with("txn-") {
+        return Err("非法的事务 id".into());
+    }
+    state.apply_transaction(&txn)
 }
 
 #[cfg(test)]

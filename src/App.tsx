@@ -1,12 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Search, RefreshCw } from "lucide-react";
+import { Search, RefreshCw, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { getPackageDetail, searchPackages } from "@/lib/api";
-import type { PackageDetail as PackageDetailT, PackageEntry, ViewFilter } from "@/types";
+import {
+  applyTransaction,
+  getPackageDetail,
+  resolveChanges,
+  searchPackages,
+} from "@/lib/api";
+import {
+  changeActionLabel,
+  changeActionTone,
+} from "@/types";
+import type {
+  PackageDetail as PackageDetailT,
+  PackageEntry,
+  Transaction,
+  TxnOp,
+  ViewFilter,
+} from "@/types";
 
 /** 状态徽章颜色映射 */
 const statusVariant = {
@@ -32,6 +55,18 @@ export default function App() {
   const [selected, setSelected] = useState<PackageEntry | null>(null);
   const [detail, setDetail] = useState<PackageDetailT | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+
+  // M3：事务预览与执行
+  const [preview, setPreview] = useState<{
+    op: TxnOp;
+    /** 操作中文标签（安装/升级/卸载） */
+    label: string;
+    txn: Transaction | null;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
 
   const parentRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<number | undefined>(undefined);
@@ -87,6 +122,52 @@ export default function App() {
       setError(String(e));
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  // 发起变更预览（resolve_changes，不改系统）
+  const startPreview = async (op: TxnOp) => {
+    if (!selected) return;
+    // 操作标签：upgradable 状态点安装按钮实为"升级"
+    const label =
+      op === "remove"
+        ? "卸载"
+        : selected.status === "upgradable"
+          ? "升级"
+          : "安装";
+    setPreview({ op, label, txn: null });
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setResult(null);
+    try {
+      const txn = await resolveChanges(op, [selected.name]);
+      setPreview({ op, label, txn });
+    } catch (e) {
+      setPreviewError(String(e));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  // 确认并执行事务（apply_transaction，M3 降权）
+  const confirmApply = async () => {
+    if (!preview?.txn) return;
+    setApplying(true);
+    setPreviewError(null);
+    try {
+      const done = await applyTransaction(preview.txn);
+      setResult(
+        done.state === "done"
+          ? "操作已完成。"
+          : `操作返回状态：${done.state}。`
+      );
+      setPreview(null);
+      // 刷新列表状态（安装/卸载后 status 变化）
+      void load(query, view, false);
+    } catch (e) {
+      setPreviewError(String(e));
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -215,6 +296,33 @@ export default function App() {
                 <Badge variant={statusVariant[selected.status]}>
                   {statusLabel[selected.status]}
                 </Badge>
+                <div className="ml-auto flex items-center gap-2">
+                  {selected.status === "available" && (
+                    <Button
+                      size="sm"
+                      onClick={() => void startPreview("install")}
+                    >
+                      安装
+                    </Button>
+                  )}
+                  {selected.status === "upgradable" && (
+                    <Button
+                      size="sm"
+                      onClick={() => void startPreview("install")}
+                    >
+                      升级
+                    </Button>
+                  )}
+                  {selected.status === "installed" && (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => void startPreview("remove")}
+                    >
+                      卸载
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {detailLoading && (
@@ -282,8 +390,154 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {/* M3：变更预览弹窗 */}
+      <Dialog open={preview !== null} onOpenChange={(o) => !o && setPreview(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>变更预览</DialogTitle>
+            <DialogDescription>
+              即将对 <span className="font-medium">{selected?.name}</span> 执行
+              <span
+                className={
+                  preview?.op === "remove" ? "text-red-700" : "text-green-700"
+                }
+              >
+                {preview?.label ?? "操作"}
+              </span>
+              （此步只预演，不修改系统）
+            </DialogDescription>
+          </DialogHeader>
+
+          {previewLoading && (
+            <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" /> 正在预演依赖关系…
+            </div>
+          )}
+
+          {previewError && !previewLoading && (
+            <div className="text-sm text-red-600">{previewError}</div>
+          )}
+
+          {preview?.txn &&
+            !previewLoading &&
+            !previewError &&
+            preview.txn.changes.length === 0 && (
+              <div className="rounded bg-muted/60 px-4 py-3 text-sm text-muted-foreground">
+                没有需要执行的变更——这个包可能已是最新版本，或卸载会牵连系统关键组件。
+                无需确认操作。
+              </div>
+            )}
+
+          {preview?.txn && !previewLoading && preview.txn.changes.length > 0 && (
+            <div className="space-y-4">
+              {/* 变更清单 */}
+              <div className="max-h-64 overflow-auto rounded border">
+                <table className="w-full text-sm">
+                  <thead className="sticky top-0 bg-muted/50 text-left text-xs text-muted-foreground">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">包</th>
+                      <th className="px-3 py-2 font-medium">动作</th>
+                      <th className="px-3 py-2 font-medium">版本</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.txn.changes.map((c, i) => (
+                      <tr key={i} className="border-t">
+                        <td className="px-3 py-2 font-mono text-xs">{c.pkg}</td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={cn("text-xs font-medium", changeActionTone[c.action])}
+                          >
+                            {changeActionLabel[c.action] ?? c.action}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-xs text-muted-foreground">
+                          {c.from_ver ? `${c.from_ver} → ${c.to_ver ?? "?"}` : (c.to_ver ?? "—")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* 体积信息 */}
+              <div className="flex gap-4 text-xs text-muted-foreground">
+                <span>
+                  下载：
+                  {preview.txn.download_bytes > 0
+                    ? formatBytes(preview.txn.download_bytes)
+                    : "—"}
+                </span>
+                <span>
+                  磁盘：{formatDelta(preview.txn.net_disk_delta)}
+                </span>
+                <span>
+                  共 {preview.txn.changes.length} 项变更
+                </span>
+              </div>
+
+              {preview.txn.equivalent_cmd && (
+                <div className="rounded bg-muted/60 px-3 py-2 font-mono text-xs">
+                  {preview.txn.equivalent_cmd}
+                </div>
+              )}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setPreview(null)}
+              disabled={applying}
+            >
+              取消
+            </Button>
+            <Button
+              variant={preview?.op === "remove" ? "destructive" : "default"}
+              onClick={() => void confirmApply()}
+              disabled={
+                !preview?.txn ||
+                applying ||
+                previewLoading ||
+                preview.txn.changes.length === 0
+              }
+            >
+              {applying ? (
+                <>
+                  <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
+                </>
+              ) : (
+                `确认${preview?.label ?? "操作"}`
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 操作结果反馈 */}
+      {result && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded bg-card px-4 py-2 text-sm shadow-lg">
+          {result}
+        </div>
+      )}
     </div>
   );
+}
+
+/** 字节数格式化（KB/MB/GB） */
+function formatBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} kB`;
+  return `${bytes} B`;
+}
+
+/** 磁盘净变化带符号格式化 */
+function formatDelta(bytes: number): string {
+  if (bytes === 0) return "无变化";
+  const abs = formatBytes(Math.abs(bytes));
+  return bytes > 0 ? `+${abs}` : `−${abs}`;
 }
 
 /** 详情行 */

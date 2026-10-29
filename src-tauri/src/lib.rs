@@ -4,6 +4,7 @@ pub mod commands;
 pub mod index;
 pub mod model;
 pub mod parser;
+pub mod txn_parser;
 
 /// M1 冒烟用：验证 Tauri 命令链路正常
 #[tauri::command]
@@ -21,7 +22,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             commands::search_packages,
-            commands::get_package_detail
+            commands::get_package_detail,
+            commands::resolve_changes,
+            commands::apply_transaction
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
