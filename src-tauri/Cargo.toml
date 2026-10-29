@@ -3,6 +3,9 @@ name = "apt-gui"
 version = "0.1.0"
 description = "Linux APT 包管理器图形界面"
 edition = "2021"
+# 存在多个二进制（apt-gui 主应用 + bench_read 基准工具）时，
+# 指定 cargo run 的默认目标为主应用，避免歧义
+default-run = "apt-gui"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
