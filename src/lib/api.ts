@@ -4,6 +4,7 @@ import type {
   PackageDetail,
   PackageEntry,
   Page,
+  SourceRefresh,
   Transaction,
   TxnOp,
   ViewFilter,
@@ -40,4 +41,9 @@ export function resolveChanges(
 /// IF-04：执行已确认事务（M3 降权跑通）
 export function applyTransaction(txn: Transaction): Promise<Transaction> {
   return invoke<Transaction>("apply_transaction", { txn });
+}
+
+/// IF-05：刷新包索引（FR-10，逐源返回结果）
+export function refreshLists(): Promise<SourceRefresh[]> {
+  return invoke<SourceRefresh[]>("refresh_lists");
 }

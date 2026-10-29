@@ -24,7 +24,8 @@ pub fn run() {
             commands::search_packages,
             commands::get_package_detail,
             commands::resolve_changes,
-            commands::apply_transaction
+            commands::apply_transaction,
+            commands::refresh_lists
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

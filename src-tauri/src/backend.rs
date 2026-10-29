@@ -10,7 +10,9 @@
 //! **M3 边界**：`apply_transaction` 本期**不提权**（降权以普通用户 fork apt，
 //! 真实装/卸可能因权限失败，但流程、错误码完整）。提权在 M5 引入。
 
-use crate::model::{PackageDetail, PackageEntry, Page, PackageStatus, Transaction, TxnOp};
+use crate::model::{
+    PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction, TxnOp,
+};
 
 /// 包名是否合法（防注入白名单）
 ///
@@ -88,4 +90,9 @@ pub trait Backend: Send + Sync {
     /// M3 降权执行：fork apt 跑真实装/卸（可能权限失败），提权留 M5。
     /// 成功返回 state=done 的事务，失败返回携带原因的错误。
     fn apply_transaction(&self, txn: &Transaction) -> Result<Transaction, String>;
+
+    /// 刷新包索引（对应 IF-05 refresh_lists，FR-10）。
+    ///
+    /// 逐源返回刷新结果，前端可据此展示哪些源成功/失败。不改已装包，仅刷新候选索引。
+    fn refresh_lists(&self) -> Result<Vec<SourceRefresh>, String>;
 }

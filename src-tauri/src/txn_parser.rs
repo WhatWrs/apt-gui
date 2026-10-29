@@ -16,7 +16,7 @@
 //! # 健壮性（对应 TR-05）
 //! 体积行缺失时降级为 0，不影响变更集解析；未知行跳过不告警。
 
-use crate::model::{Change, TxnOp};
+use crate::model::{Change, SourceRefresh, TxnOp};
 
 /// 解析 dry-run 输出的结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +202,123 @@ pub fn parse_dry_run(output: &str) -> DryRunResult {
 /// 由操作类型 + 包名列表构造"等效命令"（FR-12，M3 展示用）
 pub fn equivalent_command(op: TxnOp, packages: &[String]) -> String {
     let op_str = op.to_string();
-    format!("apt-get {op_str} -s {}", packages.join(" "))
+    if packages.is_empty() {
+        format!("apt-get {op_str} -s")
+    } else {
+        format!("apt-get {op_str} -s {}", packages.join(" "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4：apt update 输出解析（FR-10 / AC-FR10-01）
+// ---------------------------------------------------------------------------
+
+/// 逐源解析 `apt update` 的输出（真实采样，apt 3.0.3 / LC_ALL=C）。
+///
+/// 输入为 apt update 的 stdout+stderr 合并文本。逐源状态以两类行呈现：
+///
+/// - 命中：`Hit:1 http://deb.debian.org/debian trixie InRelease`
+/// - 获取：`Get:2 http://deb.debian.org/debian trixie/main amd64 Packages [3,456 kB]`
+/// - 忽略（非本架构）：`Ign:3 ... Translation-en`
+/// - 错误：`Err:4 http://deb.debian.org/debian trixie/main amd64 Packages`（下一行给原因）
+///
+/// 输出：按"源描述符"归并，成功（Hit/Get）为 ok，Err 为失败并附原因。
+/// `total_ms` 为命令整体耗时（前端展示用）；`overall_ok` 为整体是否成功。
+pub fn parse_update_output(output: &str, total_ms: u64, overall_ok: bool) -> Vec<SourceRefresh> {
+    // 源描述符：去掉行首状态词与序号（`Hit:1` / `Get:2` / `Err:4`）后的剩余部分
+    // 同一源多行（InRelease / Packages / Translation）用同一描述符归并。
+    let mut sources: Vec<SourceRefresh> = Vec::new();
+    let mut err_next_detail: Option<String> = None;
+
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(rest) = line
+            .strip_prefix("Hit:")
+            .or_else(|| line.strip_prefix("Get:"))
+            .or_else(|| line.strip_prefix("Ign:"))
+        {
+            // 去掉序号 `1 ...`，并归一化到"仓库"粒度（去文件类型词），
+            // 使 InRelease/Packages/Translation-en 归并到同一源。
+            let desc = normalize_descriptor(strip_index(rest));
+            push_or_update(&mut sources, &desc, true, "ok");
+            err_next_detail = None;
+        } else if let Some(rest) = line.strip_prefix("Err:") {
+            let desc = normalize_descriptor(strip_index(rest));
+            push_or_update(&mut sources, &desc, false, "error");
+            err_next_detail = Some(desc.to_string());
+        } else if let Some(detail) = err_next_detail.take() {
+            // Err 行的下一行通常给出具体原因
+            let reason = line.trim();
+            set_detail(&mut sources, &detail, format!("错误：{reason}"));
+        }
+    }
+
+    // 命令整体失败但未捕获任何 Err 行（如无权限/无网络连接）：补一条总览
+    if !overall_ok && sources.is_empty() {
+        sources.push(SourceRefresh {
+            name: "（整体）".into(),
+            ok: false,
+            detail: format!("apt update 失败（耗时 {total_ms} ms），未获取到任何源。"),
+        });
+    }
+    sources
+}
+
+/// 去掉行首序号（`Hit:1 ` → 余下内容；无空格则原样返回）
+fn strip_index(s: &str) -> &str {
+    s.trim_start()
+        .split_once(' ')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(s.trim())
+}
+
+/// 把 apt update 行归一化到"仓库"粒度（FR-10 逐源展示用）。
+///
+/// 输入如 `http://deb.debian.org/debian trixie/main amd64 Packages [3,456 kB]`，
+/// 归并为 `http://deb.debian.org/debian trixie`（URL + suite）。
+/// 规则：保留前两个 token（URL + suite），丢弃组件（/main）、架构段与文件类型词，
+/// 使同一仓库的 InRelease/Packages 多行合并为一源。
+fn normalize_descriptor(s: &str) -> String {
+    // 去掉 `[size]` 方括号
+    let no_bracket = s.split('[').next().unwrap_or(s).trim();
+    let mut tokens = no_bracket.split_whitespace();
+    let url = tokens.next().unwrap_or("");
+    let suite_full = tokens.next().unwrap_or("");
+    // 去掉组件（trixie/main → trixie）并防御性过滤已知文件类型词
+    let suite = suite_full.split('/').next().unwrap_or("");
+    let suite = if is_filetype_like(suite) { "" } else { suite };
+    if suite.is_empty() {
+        url.to_string()
+    } else {
+        format!("{url} {suite}")
+    }
+}
+
+/// 判断词是否为 apt update 行末的"内容文件"类型词（架构段紧跟其后时用）
+fn is_filetype_like(tok: &str) -> bool {
+    matches!(tok, "InRelease" | "Release" | "Packages" | "Sources" | "Contents")
+        || tok.starts_with("Translation")
+}
+
+/// 若已存在同名源则更新其状态为最新；否则新增。
+/// 同一源多行（先 Hit:1 再 Get:2）以最后一次为主（都为成功，无妨）。
+fn push_or_update(sources: &mut Vec<SourceRefresh>, name: &str, ok: bool, detail: &str) {
+    if let Some(s) = sources.iter_mut().find(|s| s.name == name) {
+        s.ok = ok;
+        s.detail = detail.to_string();
+    } else {
+        sources.push(SourceRefresh {
+            name: name.to_string(),
+            ok,
+            detail: detail.to_string(),
+        });
+    }
+}
+
+fn set_detail(sources: &mut [SourceRefresh], name: &str, detail: String) {
+    if let Some(s) = sources.iter_mut().find(|s| s.name == name) {
+        s.detail = detail;
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +423,51 @@ Remv a [1.0]";
         let pkgs = vec!["a".to_string(), "b".to_string()];
         let cmd = equivalent_command(TxnOp::Install, &pkgs);
         assert_eq!(cmd, "apt-get install -s a b");
+    }
+
+    #[test]
+    fn equivalent_cmd_empty_packages() {
+        // upgrade/dist-upgrade/autoremove 为全系统语义，无包名
+        let cmd = equivalent_command(TxnOp::Upgrade, &[]);
+        assert_eq!(cmd, "apt-get upgrade -s");
+    }
+
+    #[test]
+    fn parse_update_merges_hit_and_err_per_source() {
+        let out = "\
+Hit:1 http://deb.debian.org/debian trixie InRelease
+Get:2 http://deb.debian.org/debian trixie/main amd64 Packages [3,456 kB]
+Err:3 http://security.debian.org/debian-security trixie-security/main amd64 Packages
+  Temporary failure resolving 'security.debian.org'
+Fetched 3,456 kB in 2s (1,728 kB/s)
+Reading package lists... Done
+Building dependency tree... Done
+All packages are up to date.";
+        let r = parse_update_output(out, 2000, true);
+        // 两个不同源（debian 的 InRelease 与 Packages 归并为同一仓库）
+        assert_eq!(r.len(), 2);
+        // debian 源成功
+        let debian = r
+            .iter()
+            .find(|s| s.name.starts_with("http://deb.debian.org"))
+            .expect("debian 源存在");
+        assert!(debian.ok);
+        assert_eq!(debian.name, "http://deb.debian.org/debian trixie");
+        // security 源失败且带原因
+        let security = r
+            .iter()
+            .find(|s| s.name.starts_with("http://security.debian.org"))
+            .expect("security 源存在");
+        assert!(!security.ok);
+        assert_eq!(security.name, "http://security.debian.org/debian-security trixie-security");
+        assert!(security.detail.contains("Temporary failure"));
+    }
+
+    #[test]
+    fn parse_update_overall_failure_adds_summary() {
+        let r = parse_update_output("E: Could not open lock file", 300, false);
+        assert_eq!(r.len(), 1);
+        assert!(!r[0].ok);
+        assert!(r[0].detail.contains("apt update 失败"));
     }
 }

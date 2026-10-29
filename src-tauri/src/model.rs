@@ -91,6 +91,8 @@ pub struct Page<T> {
 // ---------------------------------------------------------------------------
 
 /// 事务操作类型（中立枚举）
+///
+/// M4 扩展升级与清理族：`Upgrade`/`DistUpgrade`（FR-05）、`AutoRemove`/`Clean`（FR-11）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TxnOp {
@@ -100,12 +102,30 @@ pub enum TxnOp {
     Remove,
     /// 清除（删除配置，PRD BR-02）
     Purge,
+    /// 升级（保守：只升级指定包到新版本，不增删依赖，BR-03）
+    Upgrade,
+    /// 全系统升级（高风险：可能增删依赖，BR-03 需与 upgrade 文案区分）
+    DistUpgrade,
+    /// 自动移除孤儿依赖（PRD FR-11，删除类操作）
+    AutoRemove,
+    /// 清理缓存（PRD FR-11，豁免变更预览，无变更集）
+    Clean,
 }
 
 impl TxnOp {
-    /// 是否为删除类操作（卸载/清除），前端需红色警示
+    /// 是否为删除类操作（卸载/清除/autoremove），前端需红色警示
     pub fn is_removal(&self) -> bool {
-        matches!(self, Self::Remove | Self::Purge)
+        matches!(self, Self::Remove | Self::Purge | Self::AutoRemove)
+    }
+
+    /// 是否豁免变更预览（clean 无变更集，直接执行）
+    pub fn is_preview_exempt(&self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    /// 是否为高风险全系统操作（dist-upgrade），前端需二次确认
+    pub fn is_high_risk(&self) -> bool {
+        matches!(self, Self::DistUpgrade)
     }
 }
 
@@ -115,6 +135,10 @@ impl std::fmt::Display for TxnOp {
             Self::Install => "install",
             Self::Remove => "remove",
             Self::Purge => "purge",
+            Self::Upgrade => "upgrade",
+            Self::DistUpgrade => "dist-upgrade",
+            Self::AutoRemove => "autoremove",
+            Self::Clean => "clean",
         };
         write!(f, "{s}")
     }
@@ -154,6 +178,10 @@ pub struct Change {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     pub txn_id: String,
+    /// 原始操作类型（apply 直接据此执行，M4 起不再从变更集反推）
+    pub op: TxnOp,
+    /// 用户请求的原始包名列表（apply 用它跑 apt 命令；含连带变更由 apt 处理）
+    pub packages: Vec<String>,
     /// 变更集：将安装 / 升级 / 删除的包
     pub changes: Vec<Change>,
     /// 下载体积（字节，apt 输出 `Need to get` 解析；无则 0）
@@ -181,6 +209,17 @@ impl Transaction {
             .filter(|c| c.action == "remove" || c.action == "purge")
             .count()
     }
+}
+
+/// 单源索引刷新结果（FR-10，IF-05 refresh_lists 的输出承载）
+///
+/// 发行版中立（NFR-10）：`name` 为源名，`ok` 为是否刷新成功，
+/// `detail` 为人类可读摘要。具体解析由后端（apt update 输出）负责。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRefresh {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
 /// 错误载荷（DATA-05，跨 IPC 传递，对齐 DEC-06）

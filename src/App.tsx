@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Search, RefreshCw, Loader2 } from "lucide-react";
+import { Search, RefreshCw, Loader2, Wrench, Trash2, Database, Layers } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -16,16 +16,20 @@ import { cn } from "@/lib/utils";
 import {
   applyTransaction,
   getPackageDetail,
+  refreshLists,
   resolveChanges,
   searchPackages,
 } from "@/lib/api";
 import {
   changeActionLabel,
   changeActionTone,
+  txnOpDanger,
+  txnOpLabel,
 } from "@/types";
 import type {
   PackageDetail as PackageDetailT,
   PackageEntry,
+  SourceRefresh,
   Transaction,
   TxnOp,
   ViewFilter,
@@ -61,12 +65,22 @@ export default function App() {
     op: TxnOp;
     /** 操作中文标签（安装/升级/卸载） */
     label: string;
+    /** 高风险操作（dist-upgrade）需二次确认 */
+    highRisk: boolean;
     txn: Transaction | null;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
+  /** 高风险操作（dist-upgrade）二次确认是否已点过 */
+  const [riskConfirmed, setRiskConfirmed] = useState(false);
   const [result, setResult] = useState<string | null>(null);
+
+  // M4：源刷新状态 + 清理缓存（豁免预览，直接执行）
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshResult, setRefreshResult] = useState<SourceRefresh[] | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [cleaning, setCleaning] = useState(false);
 
   const parentRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<number | undefined>(undefined);
@@ -125,7 +139,7 @@ export default function App() {
     }
   };
 
-  // 发起变更预览（resolve_changes，不改系统）
+  // 发起变更预览（resolve_changes，不改系统）——针对选中的包
   const startPreview = async (op: TxnOp) => {
     if (!selected) return;
     // 操作标签：upgradable 状态点安装按钮实为"升级"
@@ -135,17 +149,80 @@ export default function App() {
         : selected.status === "upgradable"
           ? "升级"
           : "安装";
-    setPreview({ op, label, txn: null });
+    setPreview({ op, label, highRisk: false, txn: null });
+    setRiskConfirmed(false);
     setPreviewLoading(true);
     setPreviewError(null);
     setResult(null);
     try {
       const txn = await resolveChanges(op, [selected.name]);
-      setPreview({ op, label, txn });
+      setPreview({ op, label, highRisk: false, txn });
     } catch (e) {
       setPreviewError(String(e));
     } finally {
       setPreviewLoading(false);
+    }
+  };
+
+  // M4：发起系统级操作预览（无选中包，空包名=全系统语义）
+  const startSystemOp = async (op: TxnOp) => {
+    const label = txnOpLabel[op];
+    const highRisk = op === "dist-upgrade";
+    setPreview({ op, label, highRisk, txn: null });
+    setRiskConfirmed(false);
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setResult(null);
+    try {
+      const txn = await resolveChanges(op, []);
+      setPreview({ op, label, highRisk, txn });
+    } catch (e) {
+      setPreviewError(String(e));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  // M4：刷新包索引（IF-05，逐源反馈）
+  const doRefresh = async () => {
+    setRefreshing(true);
+    setRefreshError(null);
+    setRefreshResult(null);
+    try {
+      const sources = await refreshLists();
+      setRefreshResult(sources);
+      // 源刷新后候选版本可能变化，重载列表
+      void load(query, view, false);
+    } catch (e) {
+      setRefreshError(String(e));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  // M4：清理缓存（clean，豁免预览，直接执行）
+  const doClean = async () => {
+    setCleaning(true);
+    try {
+      // clean 无变更预览，直接构造一个空事务走 apply（后端 run_clean）
+      const txn: Transaction = {
+        txn_id: "clean-direct",
+        op: "clean",
+        packages: [],
+        changes: [],
+        download_bytes: 0,
+        net_disk_delta: 0,
+        equivalent_cmd: "apt-get clean",
+        state: "pending",
+      };
+      const done = await applyTransaction(txn);
+      setResult(
+        done.state === "done" ? "缓存已清理。" : `清理返回状态：${done.state}。`
+      );
+    } catch (e) {
+      setResult(`清理失败：${String(e)}`);
+    } finally {
+      setCleaning(false);
     }
   };
 
@@ -158,11 +235,11 @@ export default function App() {
       const done = await applyTransaction(preview.txn);
       setResult(
         done.state === "done"
-          ? "操作已完成。"
+          ? `${preview.label}操作已完成。`
           : `操作返回状态：${done.state}。`
       );
       setPreview(null);
-      // 刷新列表状态（安装/卸载后 status 变化）
+      // 刷新列表状态（安装/卸载/升级后 status 变化）
       void load(query, view, false);
     } catch (e) {
       setPreviewError(String(e));
@@ -216,8 +293,87 @@ export default function App() {
           >
             可升级
           </Button>
+          <span className="mx-1 h-5 w-px bg-border" />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void doRefresh()}
+            disabled={refreshing}
+            title="刷新软件源索引（apt update）"
+          >
+            <RefreshCw
+              className={cn("mr-1 h-3.5 w-3.5", refreshing && "animate-spin")}
+            />
+            刷新源
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void startSystemOp("upgrade")}
+            title="升级所有可升级的包（保守）"
+          >
+            <Layers className="mr-1 h-3.5 w-3.5" />
+            全系统升级
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void startSystemOp("dist-upgrade")}
+            title="全系统升级（含解决依赖，可能增删包，需二次确认）"
+          >
+            <Wrench className="mr-1 h-3.5 w-3.5" />
+            深度升级
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void startSystemOp("autoremove")}
+            title="移除孤立依赖包（autoremove）"
+          >
+            <Trash2 className="mr-1 h-3.5 w-3.5" />
+            清理孤立依赖
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void doClean()}
+            disabled={cleaning}
+            title="清理下载缓存（apt clean，直接执行）"
+          >
+            <Database className="mr-1 h-3.5 w-3.5" />
+            清理缓存
+          </Button>
         </div>
       </header>
+
+      {/* M4：源刷新结果反馈 */}
+      {refreshResult && refreshResult.length > 0 && (
+        <div className="border-b bg-muted/40 px-4 py-2 text-sm">
+          <div className="mb-1 flex items-center gap-2 text-xs font-medium text-muted-foreground">
+            <RefreshCw className="h-3 w-3" /> 软件源刷新结果
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {refreshResult.map((s, i) => (
+              <span
+                key={i}
+                className={cn(
+                  "rounded px-2 py-0.5 text-xs",
+                  s.ok ? "bg-green-100 text-green-800" : "bg-red-100 text-red-800"
+                )}
+                title={s.detail}
+              >
+                {s.name}
+                {s.ok ? " ✓" : " ✗"}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      {refreshError && (
+        <div className="border-b bg-red-50 px-4 py-2 text-sm text-red-700">
+          刷新源失败：{refreshError}
+        </div>
+      )}
 
       {/* 主体：左列表 + 右详情 */}
       <div className="flex min-h-0 flex-1">
@@ -397,10 +553,18 @@ export default function App() {
           <DialogHeader>
             <DialogTitle>变更预览</DialogTitle>
             <DialogDescription>
-              即将对 <span className="font-medium">{selected?.name}</span> 执行
+              {selected ? (
+                <>
+                  即将对 <span className="font-medium">{selected.name}</span> 执行
+                </>
+              ) : (
+                <>即将执行</>
+              )}
               <span
                 className={
-                  preview?.op === "remove" ? "text-red-700" : "text-green-700"
+                  preview && txnOpDanger.has(preview.op)
+                    ? "text-red-700"
+                    : "text-green-700"
                 }
               >
                 {preview?.label ?? "操作"}
@@ -494,8 +658,17 @@ export default function App() {
               取消
             </Button>
             <Button
-              variant={preview?.op === "remove" ? "destructive" : "default"}
-              onClick={() => void confirmApply()}
+              variant={
+                preview && txnOpDanger.has(preview.op) ? "destructive" : "default"
+              }
+              onClick={() => {
+                // 高风险操作（dist-upgrade）：第一次点击进入二次确认，再点才执行
+                if (preview?.highRisk && !riskConfirmed) {
+                  setRiskConfirmed(true);
+                  return;
+                }
+                void confirmApply();
+              }}
               disabled={
                 !preview?.txn ||
                 applying ||
@@ -507,6 +680,8 @@ export default function App() {
                 <>
                   <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
                 </>
+              ) : preview?.highRisk && !riskConfirmed ? (
+                `再次点击确认${preview?.label ?? "操作"}`
               ) : (
                 `确认${preview?.label ?? "操作"}`
               )}

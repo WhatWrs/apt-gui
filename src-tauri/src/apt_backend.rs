@@ -18,9 +18,9 @@ use std::sync::Arc;
 use crate::backend::{validate_pkg_names, Backend, ViewFilter};
 use crate::index::PackageIndex;
 use crate::model::{
-    PackageDetail, PackageEntry, Page, PackageStatus, Transaction, TxnOp, TxnState,
+    PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState,
 };
-use crate::txn_parser::{equivalent_command, parse_dry_run};
+use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 
 /// apt 后端，持有一个只读索引
 pub struct AptBackend {
@@ -100,13 +100,22 @@ impl Backend for AptBackend {
     }
 
     fn resolve_changes(&self, op: TxnOp, packages: &[String]) -> Result<Transaction, String> {
-        validate_pkg_names(packages)?;
+        // 升级/全系统升级/autoremove 可为空包名（全系统语义）
+        if !matches!(op, TxnOp::Upgrade | TxnOp::DistUpgrade | TxnOp::AutoRemove) {
+            validate_pkg_names(packages)?;
+        }
+        // clean 豁免预览：不产生变更集
+        if op.is_preview_exempt() {
+            return Err("clean 不参与变更预览，请直接执行".into());
+        }
         let out = self.run_dry_run(op, packages)?;
         let parsed = parse_dry_run(&out);
 
         let txn_id = crate::commands::new_txn_id();
         Ok(Transaction {
             txn_id,
+            op,
+            packages: packages.to_vec(),
             changes: parsed.changes,
             download_bytes: parsed.download_bytes,
             net_disk_delta: parsed.net_disk_delta,
@@ -116,28 +125,23 @@ impl Backend for AptBackend {
     }
 
     fn apply_transaction(&self, txn: &Transaction) -> Result<Transaction, String> {
-        // 由变更集还原出要操作的包与动作（取用户请求的主包；M3 简化）
-        // 注：变更集含连带包，但 apply 只需针对用户选中的主包执行，
-        // apt 会自动处理连带依赖。这里取 changes 里用户请求的包。
+        // 直接用事务记录的操作类型与原始包名执行（不再从变更集反推），
+        // 对齐 DEC-05"apply 用用户确认的操作"。clean 豁免预览，直接执行。
+        if txn.op.is_preview_exempt() {
+            return self.run_clean();
+        }
         if txn.changes.is_empty() {
             return Err("事务没有变更，无可执行".into());
         }
-        // 从等效命令还原操作与包（更稳妥：重新 resolve 一次确认，见 Q6）
-        // M3 简化：基于 changes 首包的 action 推断，但 actions 可能混合。
-        // 采用最稳妥方式：重新 resolve 并 diff（apply 一致性，Q6）。
 
         // —— Q6 一致性校验：re-resolve 并与 pending 对比 ——
         self.re_resolve_guard(txn)?;
 
-        // 提取要实际执行的 (op, packages)
-        let op = Self::op_for_changes(&txn.changes)?;
-        let packages: Vec<String> = Self::primary_packages(&txn.changes);
-
+        // 执行：apt-get {op} -y {packages}
         let mut cmd = Self::apt_cmd();
-        // 非交互确认，避免等待输入
-        cmd.arg(op.to_string())
+        cmd.arg(txn.op.to_string())
             .arg("-y")
-            .args(&packages)
+            .args(&txn.packages)
             .stdin(std::process::Stdio::null());
         let out = cmd.output().map_err(|e| format!("执行 apt 失败: {e}"))?;
 
@@ -151,16 +155,59 @@ impl Backend for AptBackend {
             Err(format!("apt 执行失败: {}", stderr.trim()))
         }
     }
+
+    /// 刷新包索引（IF-05，AC-FR10-01）：`apt update`，逐源返回结果。
+    ///
+    /// 解析 apt update 输出，按源拆分成功/失败/耗时。M4 降权执行（可能权限受限）。
+    fn refresh_lists(&self) -> Result<Vec<SourceRefresh>, String> {
+        let mut cmd = Self::apt_cmd();
+        cmd.arg("update")
+            .arg("-o")
+            .arg("Dir::Etc::sourcelist=/dev/null")
+            .arg("-o")
+            .arg("Dir::Etc::sourceparts=/etc/apt/sources.list.d")
+            .stdin(std::process::Stdio::null());
+        let start = std::time::Instant::now();
+        let out = cmd.output().map_err(|e| format!("执行 apt update 失败: {e}"))?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sources = parse_update_output(&output, elapsed_ms, out.status.success());
+        Ok(sources)
+    }
 }
 
 impl AptBackend {
+    /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`。
+    fn run_clean(&self) -> Result<Transaction, String> {
+        let mut cmd = Self::apt_cmd();
+        cmd.arg("clean").stdin(std::process::Stdio::null());
+        let out = cmd.output().map_err(|e| format!("执行 apt clean 失败: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            return Err(format!("apt clean 失败: {}", stderr.trim()));
+        }
+        Ok(Transaction {
+            txn_id: crate::commands::new_txn_id(),
+            op: TxnOp::Clean,
+            packages: Vec::new(),
+            changes: Vec::new(),
+            download_bytes: 0,
+            net_disk_delta: 0,
+            equivalent_cmd: Some("apt-get clean".to_string()),
+            state: TxnState::Done,
+        })
+    }
+
     /// Q6 一致性：apply 前重新 resolve 并与 pending 的变更集 diff。
     ///
     /// 若不一致（预览后系统状态已变），返回错误提示重新预览。
     fn re_resolve_guard(&self, txn: &Transaction) -> Result<(), String> {
-        let op = Self::op_for_changes(&txn.changes)?;
-        let packages = Self::primary_packages(&txn.changes);
-        let fresh = self.run_dry_run(op, &packages).map_err(|e| {
+        // 用事务记录的 op 与原始包名重新 dry-run
+        let fresh = self.run_dry_run(txn.op, &txn.packages).map_err(|e| {
             format!("预览后系统状态可能已变化，请重新预览。({e})")
         })?;
         let fresh_parsed = parse_dry_run(&fresh);
@@ -181,88 +228,38 @@ impl AptBackend {
         }
         Ok(())
     }
-
-    /// 由变更集推断操作类型（安装为主 install，删除为主 remove/purge）
-    fn op_for_changes(changes: &[crate::model::Change]) -> Result<TxnOp, String> {
-        let removal = changes
-            .iter()
-            .filter(|c| c.action == "remove" || c.action == "purge")
-            .count();
-        let install = changes
-            .iter()
-            .filter(|c| c.action == "install" || c.action == "upgrade")
-            .count();
-        if removal > 0 && install == 0 {
-            // 删除操作，看是否 purge
-            if changes.iter().any(|c| c.action == "purge") {
-                Ok(TxnOp::Purge)
-            } else {
-                Ok(TxnOp::Remove)
-            }
-        } else if install > 0 && removal == 0 {
-            Ok(TxnOp::Install)
-        } else {
-            Err("变更集混合安装与删除，暂不支持单事务混操作".into())
-        }
-    }
-
-    /// 提取主包：优先取用户请求变更里 install/remove 的核心包。
-    /// M3 简化：取第一个非 Conf 的变更包。
-    fn primary_packages(changes: &[crate::model::Change]) -> Vec<String> {
-        changes
-            .iter()
-            .map(|c| c.pkg.clone())
-            .collect::<Vec<_>>()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Change;
 
-    fn change(action: &str) -> Change {
-        Change {
-            pkg: "p".into(),
-            action: action.into(),
-            from_ver: None,
-            to_ver: None,
-        }
+    #[test]
+    fn txn_op_removal_classification_includes_autoremove() {
+        assert!(TxnOp::AutoRemove.is_removal());
+        assert!(!TxnOp::Upgrade.is_removal());
+        assert!(!TxnOp::Clean.is_removal());
     }
 
     #[test]
-    fn op_for_install_detected() {
-        let changes = vec![change("install"), change("install")];
-        assert_eq!(AptBackend::op_for_changes(&changes).unwrap(), TxnOp::Install);
+    fn txn_op_preview_exempt_only_clean() {
+        assert!(TxnOp::Clean.is_preview_exempt());
+        assert!(!TxnOp::Upgrade.is_preview_exempt());
+        assert!(!TxnOp::AutoRemove.is_preview_exempt());
     }
 
     #[test]
-    fn op_for_upgrade_treated_as_install() {
-        let changes = vec![change("upgrade")];
-        assert_eq!(AptBackend::op_for_changes(&changes).unwrap(), TxnOp::Install);
+    fn txn_op_high_risk_only_distupgrade() {
+        assert!(TxnOp::DistUpgrade.is_high_risk());
+        assert!(!TxnOp::Upgrade.is_high_risk());
     }
 
     #[test]
-    fn op_for_remove_detected() {
-        let changes = vec![change("remove"), change("remove")];
-        assert_eq!(AptBackend::op_for_changes(&changes).unwrap(), TxnOp::Remove);
-    }
-
-    #[test]
-    fn op_for_purge_detected() {
-        let changes = vec![change("purge"), change("remove")];
-        assert_eq!(AptBackend::op_for_changes(&changes).unwrap(), TxnOp::Purge);
-    }
-
-    #[test]
-    fn op_for_mixed_rejected() {
-        let changes = vec![change("install"), change("remove")];
-        assert!(AptBackend::op_for_changes(&changes).is_err());
-    }
-
-    #[test]
-    fn op_for_empty_rejected() {
-        assert!(AptBackend::op_for_changes(&[]).is_err());
+    fn txn_op_display_strings() {
+        assert_eq!(TxnOp::Upgrade.to_string(), "upgrade");
+        assert_eq!(TxnOp::DistUpgrade.to_string(), "dist-upgrade");
+        assert_eq!(TxnOp::AutoRemove.to_string(), "autoremove");
+        assert_eq!(TxnOp::Clean.to_string(), "clean");
     }
 }
 

@@ -50,7 +50,14 @@ export type ViewFilter = "all" | "installed" | "upgradable";
 // ---------------------------------------------------------------------------
 
 /// 事务操作类型
-export type TxnOp = "install" | "remove" | "purge";
+export type TxnOp =
+  | "install"
+  | "remove"
+  | "purge"
+  | "upgrade"
+  | "dist-upgrade"
+  | "autoremove"
+  | "clean";
 
 /// 事务状态
 export type TxnState = "pending" | "confirmed" | "applied" | "done" | "failed";
@@ -64,14 +71,25 @@ export interface Change {
   to_ver: string | null;
 }
 
-/// 事务对象（对齐 model::Transaction）
+/// 事务对象（对齐 model::Transaction，M4 新增 op / packages）
 export interface Transaction {
   txn_id: string;
+  /** 原始操作类型（apply 直接据此执行） */
+  op: TxnOp;
+  /** 用户请求的原始包名列表（可为空=全系统操作） */
+  packages: string[];
   changes: Change[];
   download_bytes: number;
   net_disk_delta: number;
   equivalent_cmd: string | null;
   state: TxnState;
+}
+
+/// 单源索引刷新结果（对齐 model::SourceRefresh）
+export interface SourceRefresh {
+  name: string;
+  ok: boolean;
+  detail: string;
 }
 
 /// 变更动作中文标签
@@ -89,3 +107,21 @@ export const changeActionTone: Record<string, string> = {
   remove: "text-red-700",
   purge: "text-red-700",
 };
+
+/// 事务操作中文标签（按钮 / 弹窗标题用）
+export const txnOpLabel: Record<TxnOp, string> = {
+  install: "安装",
+  remove: "卸载",
+  purge: "清除",
+  upgrade: "升级",
+  "dist-upgrade": "全系统升级",
+  autoremove: "清理孤立依赖",
+  clean: "清理缓存",
+};
+
+/// 事务操作是否需要红色警示（删除/清理类）
+export const txnOpDanger: ReadonlySet<TxnOp> = new Set([
+  "remove",
+  "purge",
+  "autoremove",
+]);

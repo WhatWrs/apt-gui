@@ -7,7 +7,7 @@ use tauri::State;
 
 use crate::apt_backend::AptBackend;
 use crate::backend::{is_valid_pkg_name, Backend, ViewFilter};
-use crate::model::{PackageDetail, Page, PackageEntry, Transaction, TxnOp};
+use crate::model::{PackageDetail, Page, PackageEntry, SourceRefresh, Transaction, TxnOp};
 
 /// 前端传入的视图筛选字符串 → ViewFilter 枚举
 fn parse_view_filter(s: &str) -> ViewFilter {
@@ -66,13 +66,25 @@ fn parse_txn_op(s: &str) -> Result<TxnOp, String> {
         "install" => Ok(TxnOp::Install),
         "remove" => Ok(TxnOp::Remove),
         "purge" => Ok(TxnOp::Purge),
+        "upgrade" => Ok(TxnOp::Upgrade),
+        "dist-upgrade" => Ok(TxnOp::DistUpgrade),
+        "autoremove" => Ok(TxnOp::AutoRemove),
+        "clean" => Ok(TxnOp::Clean),
         other => Err(format!("未知的操作类型: {other}")),
     }
 }
 
+/// 需要用户显式指定包的操作：install/remove/purge/upgrade(单包)
+fn needs_packages(op: TxnOp) -> bool {
+    // upgrade 可为空（全系统）也可指定单包；dist-upgrade/autoremove/clean 为空或全系统。
+    // 判据：install/remove/purge 必须显式给包。
+    matches!(op, TxnOp::Install | TxnOp::Remove | TxnOp::Purge)
+}
+
 /// IF-03：预演写操作，返回待确认的事务（state=pending，不改系统）
 ///
-/// 参数：op（install/remove/purge）、packages（包名列表，可为多包）。
+/// 参数：op（install/remove/purge/upgrade/dist-upgrade/autoremove）、packages（可为空=全系统）。
+/// clean 豁免预览（无变更集），直接执行。
 #[tauri::command]
 pub fn resolve_changes(
     state: State<AptBackend>,
@@ -80,10 +92,16 @@ pub fn resolve_changes(
     packages: Vec<String>,
 ) -> Result<Transaction, String> {
     let op = parse_txn_op(&op)?;
-    if packages.is_empty() {
+    if needs_packages(op) && packages.is_empty() {
         return Err("未指定任何包".into());
     }
     state.resolve_changes(op, &packages)
+}
+
+/// IF-05：刷新包索引（FR-10，逐源返回结果）。
+#[tauri::command]
+pub fn refresh_lists(state: State<AptBackend>) -> Result<Vec<SourceRefresh>, String> {
+    state.refresh_lists()
 }
 
 /// IF-04：执行已确认的事务（M3 降权跑通，提权留 M5）
@@ -126,6 +144,28 @@ mod tests {
         ] {
             assert!(!is_valid_pkg_name(bad), "应非法: {bad}");
         }
+    }
+
+    #[test]
+    fn parse_txn_op_mapping() {
+        assert_eq!(parse_txn_op("install").unwrap(), TxnOp::Install);
+        assert_eq!(parse_txn_op("remove").unwrap(), TxnOp::Remove);
+        assert_eq!(parse_txn_op("purge").unwrap(), TxnOp::Purge);
+        assert_eq!(parse_txn_op("upgrade").unwrap(), TxnOp::Upgrade);
+        assert_eq!(parse_txn_op("dist-upgrade").unwrap(), TxnOp::DistUpgrade);
+        assert_eq!(parse_txn_op("autoremove").unwrap(), TxnOp::AutoRemove);
+        assert_eq!(parse_txn_op("clean").unwrap(), TxnOp::Clean);
+        assert!(parse_txn_op("hack").is_err());
+    }
+
+    #[test]
+    fn needs_packages_gating() {
+        assert!(needs_packages(TxnOp::Install));
+        assert!(needs_packages(TxnOp::Remove));
+        assert!(!needs_packages(TxnOp::Upgrade)); // 可为空=全系统
+        assert!(!needs_packages(TxnOp::DistUpgrade));
+        assert!(!needs_packages(TxnOp::AutoRemove));
+        assert!(!needs_packages(TxnOp::Clean));
     }
 
     #[test]
