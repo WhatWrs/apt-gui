@@ -10,10 +10,11 @@
 //! - 两者都有，版本不同 → Upgradable
 //! - 两者都有，版本相同 → Installed
 //!
-//! 版本比较：M1 用**字符串不等即视为可升级**的简化判定。
-//! 完整的 Debian 版本排序（epoch/upstream/revision）属后续增强，
-//! 已记入采样记录"待补充项"。
+//! 版本比较：用 [`deb_ver_cmp`] 实现 Debian 版本序（epoch/upstream/revision），
+//! 判"候选版本 > 已安装版本"才 Upgradable。不可用字符串不等——
+//! 多源同名包、epoch、`~` pre-release 等都会造成误判（见 vlc-bin 事故）。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -80,11 +81,15 @@ impl PackageIndex {
             // 已安装版本：status 文件经 read_status 已把 Version 移入 installed_version
             let installed_ver = raw.installed_version.clone().unwrap_or_default();
             if let Some(idx) = by_name.get_mut(&raw.name) {
-                // lists 里也有 → 比对版本判定 upgradable
-                let status = if idx.entry.version == installed_ver {
-                    PackageStatus::Installed
-                } else {
+                // lists 里也有 → 用 Debian 版本序判定是否可升级：
+                // 候选版本 > 已安装版本 才 Upgradable；否则（含相等、候选更旧）Installed。
+                // 不能用字符串相等——多源同名包、epoch/符号差异都会误判（见 vlc-bin 事故）。
+                let upgradable =
+                    !installed_ver.is_empty() && deb_ver_cmp(&idx.entry.version, &installed_ver) == Ordering::Greater;
+                let status = if upgradable {
                     PackageStatus::Upgradable
+                } else {
+                    PackageStatus::Installed
                 };
                 idx.entry.status = status;
                 idx.entry.installed_version = Some(installed_ver);
@@ -258,13 +263,133 @@ fn read_status(path: &str) -> Vec<RawPackage> {
 
 /// 读取 lists 索引（懒加载，体积大）。
 ///
-/// 匹配 `*binary-<arch>_Packages` 文件，多个文件按名排序后合并且
-/// 后者覆盖前者（M1 简化——完整多源去重合并属增强）。
+/// 比较两个 Debian 版本号的大小（对齐 `dpkg --compare-versions` 核心语义）。
+///
+/// 版本号格式：`[epoch:]upstream[-revision]`。
+/// 比较规则：
+/// 1. epoch（缺省 0）：数值大者胜。
+/// 2. upstream：逐段比，**数字段大于字母段**，`~` 排序最前（低于任何字符，pre-release 标记）。
+/// 3. revision（缺省 0）：与 upstream 同规则。
+///
+/// 用于判定"候选版本是否比已安装版本新"（是否 Upgradable），以及多源候选去重。
+/// 不可用字符串比较——epoch、`~`、`+`、版本段错位都会造成误判。
+pub fn deb_ver_cmp(a: &str, b: &str) -> Ordering {
+    let (a_epoch, a_rest) = split_epoch(a);
+    let (b_epoch, b_rest) = split_epoch(b);
+    let e = a_epoch.cmp(&b_epoch);
+    if e != Ordering::Equal {
+        return e;
+    }
+    // upstream[-revision]：最后一个 `-` 前为 upstream，后为 revision
+    let (a_up, a_rev) = split_revision(a_rest);
+    let (b_up, b_rev) = split_revision(b_rest);
+    let u = cmp_segment(&a_up, &b_up);
+    if u != Ordering::Equal {
+        return u;
+    }
+    cmp_segment(&a_rev, &b_rev)
+}
+
+/// 解析 epoch：`[数字]:` 前缀；无冒号则 epoch=0，剩余为完整版本。
+fn split_epoch(v: &str) -> (u64, &str) {
+    match v.split_once(':') {
+        Some((prefix, rest)) => {
+            let epoch = prefix.parse::<u64>().unwrap_or(0);
+            (epoch, rest)
+        }
+        None => (0, v),
+    }
+}
+
+/// 拆出 upstream 与 revision：最后一个 `-` 前为 upstream，后为 revision。
+/// 无 `-` 时 revision 为空串（视为 0，但在段比较时用空串兜底）。
+fn split_revision(v: &str) -> (&str, &str) {
+    match v.rfind('-') {
+        Some(i) => (&v[..i], &v[i + 1..]),
+        None => (v, ""),
+    }
+}
+
+/// 逐"字符段"比较两个版本串（dpkg 核心比较逻辑）。
+///
+/// - `~` 特殊：小于任何字符（pre-release）。
+/// - 数字段整体比较数值；字母/符号段按字典序。
+/// - 数字段 > 字母段（1.0 的 `1` 数字段大于 `a` 字母段）。
+fn cmp_segment(a: &str, b: &str) -> Ordering {
+    let mut ai = 0;
+    let mut bi = 0;
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+
+    loop {
+        let ac = a_chars.get(ai).copied();
+        let bc = b_chars.get(bi).copied();
+
+        // `~` 排序最低：一方是 ~、另一方是串尾时，~ 方更小
+        //（1.0~rc1 < 1.0）
+        if ac == Some('~') && bc != Some('~') {
+            return Ordering::Less;
+        }
+        if bc == Some('~') && ac != Some('~') {
+            return Ordering::Greater;
+        }
+
+        match (ac, bc) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less, // a 更短，a < b
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                // 都是 ~ 已在上方处理；此处两者都不是 ~
+                // 数字 vs 数字：整体比数值
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let (an, na) = read_number(&a_chars, ai);
+                    let (bn, nb) = read_number(&b_chars, bi);
+                    let ord = an.cmp(&bn);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    ai = na;
+                    bi = nb;
+                    continue;
+                }
+                // 数字 vs 字母：数字段更大
+                if x.is_ascii_digit() && !y.is_ascii_digit() {
+                    return Ordering::Greater;
+                }
+                if !x.is_ascii_digit() && y.is_ascii_digit() {
+                    return Ordering::Less;
+                }
+                // 字母/符号 vs 字母/符号：按 char 字典序
+                if x != y {
+                    return x.cmp(&y);
+                }
+                ai += 1;
+                bi += 1;
+            }
+        }
+    }
+}
+
+/// 从索引位置读出一段连续数字，返回 (数值, 结束下标)。
+fn read_number(chars: &[char], start: usize) -> (u64, usize) {
+    let mut val: u64 = 0;
+    let mut i = start;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add(chars[i] as u64 - '0' as u64);
+        i += 1;
+    }
+    (val, i)
+}
+
+/// 匹配 `*binary-<arch>_Packages` 文件，读取后**按 Debian 版本序去重**：
+/// 同名包跨多个源（main/security/updates…）时，只保留版本最高的一条作为候选。
+///
+/// 不能"后者覆盖前者"——文件名排序与源优先级无关，会导致候选版本选错
+/// （见 vlc-bin 事故：main 的旧版覆盖 security 的新版，误判可升级）。
 fn read_lists(lists_dir: &str, arch: &str) -> Vec<RawPackage> {
     let suffix = format!("binary-{arch}_Packages");
-    let mut entries: Vec<RawPackage> = Vec::new();
     let Ok(dir) = std::fs::read_dir(lists_dir) else {
-        return entries;
+        return Vec::new();
     };
 
     let mut matched: Vec<String> = dir
@@ -280,13 +405,26 @@ fn read_lists(lists_dir: &str, arch: &str) -> Vec<RawPackage> {
         .collect();
     matched.sort();
 
+    // name → 版本最高的记录（跨源去重，用 Debian 版本序）
+    let mut best: HashMap<String, RawPackage> = HashMap::new();
     for fname in matched {
         let path = Path::new(lists_dir).join(&fname);
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            entries.extend(parse_index(&content));
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for pkg in parse_index(&content) {
+            match best.get_mut(&pkg.name) {
+                Some(existing) if deb_ver_cmp(&pkg.version, &existing.version) == Ordering::Greater => {
+                    *existing = pkg;
+                }
+                None => {
+                    best.insert(pkg.name.clone(), pkg);
+                }
+                _ => {} // 候选更旧或相等，保留现有
+            }
         }
     }
-    entries
+    best.into_values().collect()
 }
 
 #[cfg(test)]
@@ -377,6 +515,40 @@ mod tests {
         let q2 = idx.search("GEDIT", ViewFilter::All, 0, 100);
         assert_eq!(q2.total, 1);
         assert_eq!(q2.items[0].name, "gedit");
+    }
+
+    #[test]
+    fn deb_version_ordering() {
+        use Ordering::*;
+        let cases = [
+            ("1.0", "1.0", Equal),
+            ("1.0", "1.1", Less),
+            ("1.1", "1.0", Greater),
+            ("1.0~rc1", "1.0", Less),          // ~ 是 pre-release，低于正式版
+            ("1.0", "1.0~rc1", Greater),
+            ("2.0", "1.9", Greater),           // 数字段比较数值
+            ("1.10", "1.9", Greater),          // 10 > 9，非字典序
+            ("1:1.0", "1.0", Greater),         // epoch 大者胜
+            ("1.0-1", "1.0-2", Less),          // revision 比较
+            ("1.0-2", "1.0-1", Greater),
+            ("1.0-1", "1.0", Greater),         // 有 revision(1) > 无 revision(缺省0)，dpkg 实测
+            ("3.0.24-0+deb13u1", "3.0.23-0+deb13u1", Greater), // vlc-bin 事故场景
+            ("0ad", "0ad-data", Less),         // 前缀
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(deb_ver_cmp(a, b), want, "{a} vs {b}");
+        }
+    }
+
+    /// vlc-bin 事故回归：已装版本 = 候选版本（3.0.24）时不得判为可升级。
+    /// （候选是 main 旧版还是 security 新版，由 read_lists 的版本去重决定，
+    ///  此处验证 merge 判定不再依赖字符串相等。）
+    #[test]
+    fn equal_version_is_not_upgradable() {
+        let lists = vec![list_pkg("vlc-bin", "3.0.24-0+deb13u1", "候选")];
+        let status = vec![status_pkg("vlc-bin", "3.0.24-0+deb13u1", None)];
+        let idx = PackageIndex::from_raw(status, lists);
+        assert_eq!(idx.detail("vlc-bin").unwrap().entry.status, PackageStatus::Installed);
     }
 
     #[test]
