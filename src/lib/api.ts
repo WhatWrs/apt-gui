@@ -1,6 +1,7 @@
 // 前端 ↔ Tauri 命令调用封装（对应 MOD-Core IF-01 / IF-02）
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppSettings,
   BrokenReport,
   HistoryEntry,
   PackageDetail,
@@ -59,6 +60,16 @@ export function detectBroken(): Promise<BrokenReport> {
 /// IF-06：读取包管理历史（FR-08，只读零提权）
 export function getHistory(limit = 50): Promise<HistoryEntry[]> {
   return invoke<HistoryEntry[]>("get_history", { limit });
+}
+
+/// UI-R3 / US-UIR-02：读取 UI 偏好设置
+export function getSettings(): Promise<AppSettings> {
+  return invoke<AppSettings>("get_settings");
+}
+
+/// UI-R3 / US-UIR-02：保存 UI 偏好设置
+export function setSettings(settings: AppSettings): Promise<void> {
+  return invoke<void>("set_settings", { settings });
 }
 
 /// 把 Tauri 写操作被拒绝时抛出的值解析为结构化 WriteError。

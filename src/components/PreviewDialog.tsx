@@ -1,0 +1,214 @@
+// 变更预览弹窗（UI-R1 从 App.tsx 抽离，纯展示）
+//
+// 状态由父组件持有，本组件只负责渲染 + 转发交互。不含业务逻辑。
+
+import { Loader2, XCircle } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
+import { formatBytes, formatDelta } from "@/lib/format";
+import {
+  changeActionLabel,
+  changeActionTone,
+  txnOpDanger,
+} from "@/types";
+import type { PackageEntry, Transaction, TxnOp } from "@/types";
+
+export interface PreviewState {
+  op: TxnOp;
+  /** 操作中文标签（安装/升级/卸载） */
+  label: string;
+  /** 高风险操作（dist-upgrade）需二次确认 */
+  highRisk: boolean;
+  txn: Transaction | null;
+}
+
+interface PreviewDialogProps {
+  preview: PreviewState | null;
+  loading: boolean;
+  error: string | null;
+  applying: boolean;
+  /** 高风险操作（dist-upgrade）二次确认是否已点过 */
+  riskConfirmed: boolean;
+  selected: PackageEntry | null;
+  onClose: () => void;
+  /** 点击主要按钮（含高风险二次确认判定，逻辑由父组件或本组件判定） */
+  onPrimaryClick: () => void;
+}
+
+export function PreviewDialog({
+  preview,
+  loading,
+  error,
+  applying,
+  riskConfirmed,
+  selected,
+  onClose,
+  onPrimaryClick,
+}: PreviewDialogProps) {
+  const txn = preview?.txn ?? null;
+
+  return (
+    <Dialog open={preview !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>变更预览</DialogTitle>
+          <DialogDescription>
+            {selected ? (
+              <>
+                即将对 <span className="font-medium">{selected.name}</span> 执行
+              </>
+            ) : (
+              <>即将执行</>
+            )}
+            <span
+              className={
+                preview && txnOpDanger.has(preview.op)
+                  ? "text-red-700"
+                  : "text-green-700"
+              }
+            >
+              {preview?.label ?? "操作"}
+            </span>
+            （此步只预演，不修改系统）
+          </DialogDescription>
+        </DialogHeader>
+
+        {loading && (
+          <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>
+              正在计算
+              {preview?.label ?? "操作"}
+              {selected ? `「${selected.name}」` : "全部可升级包"}
+              的依赖关系…
+            </span>
+            <span className="text-xs opacity-70">（apt 计算依赖树，通常需数秒）</span>
+          </div>
+        )}
+
+        {error && !loading && <div className="text-sm text-red-600">{error}</div>}
+
+        {txn && !loading && !error && txn.changes.length === 0 && (
+          <div className="rounded bg-muted/60 px-4 py-3 text-sm text-muted-foreground">
+            没有需要执行的变更——这个包可能已是最新版本，或卸载会牵连系统关键组件。
+            无需确认操作。
+          </div>
+        )}
+
+        {txn && !loading && txn.changes.length > 0 && (
+          <div className="space-y-4">
+            {/* 变更清单 */}
+            <div className="max-h-64 overflow-auto rounded border">
+              <table className="w-full text-sm">
+                <thead className="sticky top-0 bg-muted/50 text-left text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">包</th>
+                    <th className="px-3 py-2 font-medium">动作</th>
+                    <th className="px-3 py-2 font-medium">版本</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {txn.changes.map((c, i) => (
+                    <tr
+                      key={i}
+                      className={cn("border-t", c.essential && "bg-red-50")}
+                    >
+                      <td className="px-3 py-2 font-mono text-xs">
+                        {c.pkg}
+                        {c.essential && (
+                          <span className="ml-2 rounded bg-red-600 px-1 py-0.5 text-[10px] font-semibold text-white">
+                            系统必需
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={cn("text-xs font-medium", changeActionTone[c.action])}
+                        >
+                          {changeActionLabel[c.action] ?? c.action}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-xs text-muted-foreground">
+                        {c.from_ver ? `${c.from_ver} → ${c.to_ver ?? "?"}` : (c.to_ver ?? "—")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 体积信息 */}
+            <div className="flex gap-4 text-xs text-muted-foreground">
+              <span>
+                下载：
+                {txn.download_bytes > 0 ? formatBytes(txn.download_bytes) : "—"}
+              </span>
+              <span>磁盘：{formatDelta(txn.net_disk_delta)}</span>
+              <span>共 {txn.changes.length} 项变更</span>
+            </div>
+
+            {txn.has_essential_removal && (
+              <div className="rounded border border-red-300 bg-red-50 px-3 py-3 text-sm text-red-800">
+                <div className="flex items-center gap-2 font-semibold">
+                  <XCircle className="h-4 w-4" />
+                  此操作将卸载系统必需包（Essential），可能导致系统无法启动。
+                </div>
+                <p className="mt-1">
+                  出于安全考虑，本图形界面不允许卸载系统必需包。
+                  请取消此操作。如确有特殊需要，请改用命令行
+                  <code className="mx-1 rounded bg-red-100 px-1">
+                    sudo apt remove --allow-remove-essential
+                  </code>
+                  并自行承担后果。
+                </p>
+              </div>
+            )}
+
+            {txn.equivalent_cmd && (
+              <div className="rounded bg-muted/60 px-3 py-2 font-mono text-xs">
+                {txn.equivalent_cmd}
+              </div>
+            )}
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={applying}>
+            取消
+          </Button>
+          <Button
+            variant={preview && txnOpDanger.has(preview.op) ? "destructive" : "default"}
+            onClick={onPrimaryClick}
+            disabled={
+              !txn ||
+              applying ||
+              loading ||
+              txn.changes.length === 0 ||
+              txn.has_essential_removal
+            }
+          >
+            {applying ? (
+              <>
+                <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
+              </>
+            ) : txn?.has_essential_removal ? (
+              "已阻止（系统必需包）"
+            ) : preview?.highRisk && !riskConfirmed ? (
+              `再次点击确认${preview?.label ?? "操作"}`
+            ) : (
+              `确认${preview?.label ?? "操作"}`
+            )}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

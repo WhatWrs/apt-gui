@@ -4,49 +4,49 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   Search,
   RefreshCw,
-  Loader2,
   Wrench,
   Trash2,
   Database,
   Layers,
-  Terminal,
-  CheckCircle2,
-  XCircle,
   History,
   Package as PackageIcon,
-  Lock,
+  ChevronDown,
+  Settings as SettingsIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
+import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
+import { LockWaitDialog, type LockWaitState } from "@/components/LockWaitDialog";
+import { SettingsDialog } from "@/components/settings-dialog";
 import {
   applyTransaction,
   detectBroken,
   getHistory,
   getPackageDetail,
+  getSettings,
   parseWriteError,
   refreshLists,
   resolveChanges,
   searchPackages,
+  setSettings,
 } from "@/lib/api";
 import {
-  changeActionLabel,
-  changeActionTone,
   historyOpLabel,
   historySourceLabel,
-  txnOpDanger,
   txnOpLabel,
 } from "@/types";
 import type {
+  AppSettings,
   HistoryEntry,
   PackageDetail as PackageDetailT,
   PackageEntry,
@@ -74,7 +74,12 @@ export default function App() {
   const [packages, setPackages] = useState<PackageEntry[]>([]);
   const [total, setTotal] = useState(0);
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<ViewFilter>("all");
+  // UI-R3 / US-UIR-02：默认视图由「全部」改「可升级」；首次启动用默认，随后按持久化偏好覆盖
+  const [view, setView] = useState<ViewFilter>("upgradable");
+  const [settings, setSettingsState] = useState<AppSettings>({
+    default_view: "upgradable",
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<PackageEntry | null>(null);
@@ -82,14 +87,7 @@ export default function App() {
   const [detailLoading, setDetailLoading] = useState(false);
 
   // M3：事务预览与执行
-  const [preview, setPreview] = useState<{
-    op: TxnOp;
-    /** 操作中文标签（安装/升级/卸载） */
-    label: string;
-    /** 高风险操作（dist-upgrade）需二次确认 */
-    highRisk: boolean;
-    txn: Transaction | null;
-  } | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
@@ -104,13 +102,7 @@ export default function App() {
   const [cleaning, setCleaning] = useState(false);
 
   // M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出，非单一转圈）
-  const [liveRun, setLiveRun] = useState<{
-    title: string;
-    lines: string[];
-    running: boolean;
-    status: "running" | "done" | "failed";
-  } | null>(null);
-  const liveRef = useRef<HTMLDivElement>(null);
+  const [liveRun, setLiveRun] = useState<LiveRunState | null>(null);
   // M5：NFR-06 启动检测 broken 包，检出时顶部提示修复入口
   const [brokenNotice, setBrokenNotice] = useState<string | null>(null);
 
@@ -123,13 +115,7 @@ export default function App() {
   const [historyError, setHistoryError] = useState<string | null>(null);
 
   // M6：Busy/LockHeld 等待-取消对话框（FLOW-02）
-  const [lockWait, setLockWait] = useState<{
-    kind: "busy" | "lockheld";
-    holder?: string;
-    message: string;
-    /** 「等待重试」：重新调用原操作（内部轮询重试，无上限，手动取消） */
-    retry: () => void;
-  } | null>(null);
+  const [lockWait, setLockWait] = useState<LockWaitState | null>(null);
 
   // M6：切换历史标签页时懒加载
   const loadHistory = useCallback(async () => {
@@ -203,13 +189,6 @@ export default function App() {
     };
   }, []);
 
-  // M5：面板新增行时自动滚动到底部
-  useEffect(() => {
-    if (liveRef.current) {
-      liveRef.current.scrollTop = liveRef.current.scrollHeight;
-    }
-  }, [liveRun?.lines]);
-
   const parentRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<number | undefined>(undefined);
 
@@ -231,9 +210,20 @@ export default function App() {
     []
   );
 
-  // 首次加载全部
+  // 首次加载：先读持久化偏好（US-UIR-02），用它决定首屏默认视图；再加载包列表
   useEffect(() => {
-    void load(query, view);
+    void (async () => {
+      let initialView: ViewFilter = "upgradable";
+      try {
+        const loaded = await getSettings();
+        setSettingsState(loaded);
+        initialView = loaded.default_view;
+        setView(loaded.default_view);
+      } catch {
+        /* 读偏好失败沿用默认「可升级」，不阻塞启动 */
+      }
+      await load(query, initialView);
+    })();
     // M5：NFR-06 启动检测 broken 包，检出时提示修复入口
     void detectBroken()
       .then((report) => {
@@ -500,9 +490,10 @@ export default function App() {
       {activeTab === "packages" && (
         <>
       {/* 顶部工具栏 */}
-      <header className="flex items-center gap-3 border-b bg-card px-4 py-3">
+      {/* 顶栏：flex-wrap 防止窄窗口横向溢出（否则「操作/设置」被推出视口外无法点击） */}
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-card px-4 py-3">
         <h1 className="text-lg font-semibold">APT 图形化包管理器</h1>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -546,43 +537,76 @@ export default function App() {
             />
             刷新源
           </Button>
+          {/* UI-R3：设置入口（读操作，常驻） */}
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void startSystemOp("upgrade")}
-            title="升级所有可升级的包（保守）"
+            onClick={() => setSettingsOpen(true)}
+            title="设置"
           >
-            <Layers className="mr-1 h-3.5 w-3.5" />
-            全系统升级
+            <SettingsIcon className="h-3.5 w-3.5" />
+            设置
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void startSystemOp("dist-upgrade")}
-            title="全系统升级（含解决依赖，可能增删包，需二次确认）"
-          >
-            <Wrench className="mr-1 h-3.5 w-3.5" />
-            深度升级
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void startSystemOp("autoremove")}
-            title="移除孤立依赖包（autoremove）"
-          >
-            <Trash2 className="mr-1 h-3.5 w-3.5" />
-            清理孤立依赖
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void doClean()}
-            disabled={cleaning}
-            title="清理下载缓存（apt clean，直接执行）"
-          >
-            <Database className="mr-1 h-3.5 w-3.5" />
-            清理缓存
-          </Button>
+          {/* 写操作折叠进「操作」菜单（US-UIR-01：读操作常驻、写操作折叠） */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="sm">
+                操作
+                <ChevronDown className="h-3.5 w-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              {/* 普通项：保守升级 */}
+              <DropdownMenuItem
+                onClick={() => void startSystemOp("upgrade")}
+              >
+                <Layers className="h-4 w-4 text-green-700" />
+                <span>
+                  <span className="block font-medium">全系统升级</span>
+                  <span className="block text-xs text-muted-foreground">
+                    保守升级所有可升级的包，不增删包
+                  </span>
+                </span>
+              </DropdownMenuItem>
+              {/* 高危项：深度升级（标红+图标+说明，与 upgrade 视觉隔离，仍为独立动作） */}
+              <DropdownMenuItem
+                onClick={() => void startSystemOp("dist-upgrade")}
+                className="text-red-700 focus:text-red-700 focus:bg-red-50"
+              >
+                <Wrench className="h-4 w-4" />
+                <span>
+                  <span className="block font-medium">深度升级</span>
+                  <span className="block text-xs text-muted-foreground">
+                    含解决依赖，可能增删包，需二次确认（高风险）
+                  </span>
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              {/* 高危项：清理孤立依赖（标红） */}
+              <DropdownMenuItem
+                onClick={() => void startSystemOp("autoremove")}
+                className="text-red-700 focus:text-red-700 focus:bg-red-50"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>
+                  <span className="block font-medium">清理孤立依赖</span>
+                  <span className="block text-xs text-muted-foreground">
+                    移除不再被需要的依赖包（autoremove）
+                  </span>
+                </span>
+              </DropdownMenuItem>
+              {/* 普通项：清理缓存（直接执行，无预览） */}
+              <DropdownMenuItem onClick={() => void doClean()} disabled={cleaning}>
+                <Database className="h-4 w-4 text-muted-foreground" />
+                <span>
+                  <span className="block font-medium">清理缓存</span>
+                  <span className="block text-xs text-muted-foreground">
+                    清空下载缓存（apt clean，直接执行）
+                  </span>
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </header>
 
@@ -891,185 +915,24 @@ export default function App() {
         </div>
       )}
 
-      {/* M3：变更预览弹窗 */}
-      <Dialog open={preview !== null} onOpenChange={(o) => !o && setPreview(null)}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>变更预览</DialogTitle>
-            <DialogDescription>
-              {selected ? (
-                <>
-                  即将对 <span className="font-medium">{selected.name}</span> 执行
-                </>
-              ) : (
-                <>即将执行</>
-              )}
-              <span
-                className={
-                  preview && txnOpDanger.has(preview.op)
-                    ? "text-red-700"
-                    : "text-green-700"
-                }
-              >
-                {preview?.label ?? "操作"}
-              </span>
-              （此步只预演，不修改系统）
-            </DialogDescription>
-          </DialogHeader>
-
-          {previewLoading && (
-            <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>
-                正在计算
-                {preview?.label ?? "操作"}
-                {selected ? `「${selected.name}」` : "全部可升级包"}
-                的依赖关系…
-              </span>
-              <span className="text-xs opacity-70">（apt 计算依赖树，通常需数秒）</span>
-            </div>
-          )}
-
-          {previewError && !previewLoading && (
-            <div className="text-sm text-red-600">{previewError}</div>
-          )}
-
-          {preview?.txn &&
-            !previewLoading &&
-            !previewError &&
-            preview.txn.changes.length === 0 && (
-              <div className="rounded bg-muted/60 px-4 py-3 text-sm text-muted-foreground">
-                没有需要执行的变更——这个包可能已是最新版本，或卸载会牵连系统关键组件。
-                无需确认操作。
-              </div>
-            )}
-
-          {preview?.txn && !previewLoading && preview.txn.changes.length > 0 && (
-            <div className="space-y-4">
-              {/* 变更清单 */}
-              <div className="max-h-64 overflow-auto rounded border">
-                <table className="w-full text-sm">
-                  <thead className="sticky top-0 bg-muted/50 text-left text-xs text-muted-foreground">
-                    <tr>
-                      <th className="px-3 py-2 font-medium">包</th>
-                      <th className="px-3 py-2 font-medium">动作</th>
-                      <th className="px-3 py-2 font-medium">版本</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.txn.changes.map((c, i) => (
-                      <tr
-                        key={i}
-                        className={cn("border-t", c.essential && "bg-red-50")}
-                      >
-                        <td className="px-3 py-2 font-mono text-xs">
-                          {c.pkg}
-                          {c.essential && (
-                            <span className="ml-2 rounded bg-red-600 px-1 py-0.5 text-[10px] font-semibold text-white">
-                              系统必需
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={cn("text-xs font-medium", changeActionTone[c.action])}
-                          >
-                            {changeActionLabel[c.action] ?? c.action}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-xs text-muted-foreground">
-                          {c.from_ver ? `${c.from_ver} → ${c.to_ver ?? "?"}` : (c.to_ver ?? "—")}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* 体积信息 */}
-              <div className="flex gap-4 text-xs text-muted-foreground">
-                <span>
-                  下载：
-                  {preview.txn.download_bytes > 0
-                    ? formatBytes(preview.txn.download_bytes)
-                    : "—"}
-                </span>
-                <span>
-                  磁盘：{formatDelta(preview.txn.net_disk_delta)}
-                </span>
-                <span>
-                  共 {preview.txn.changes.length} 项变更
-                </span>
-              </div>
-
-              {preview.txn.has_essential_removal && (
-                <div className="rounded border border-red-300 bg-red-50 px-3 py-3 text-sm text-red-800">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <XCircle className="h-4 w-4" />
-                    此操作将卸载系统必需包（Essential），可能导致系统无法启动。
-                  </div>
-                  <p className="mt-1">
-                    出于安全考虑，本图形界面不允许卸载系统必需包。
-                    请取消此操作。如确有特殊需要，请改用命令行
-                    <code className="mx-1 rounded bg-red-100 px-1">
-                      sudo apt remove --allow-remove-essential
-                    </code>
-                    并自行承担后果。
-                  </p>
-                </div>
-              )}
-
-              {preview.txn.equivalent_cmd && (
-                <div className="rounded bg-muted/60 px-3 py-2 font-mono text-xs">
-                  {preview.txn.equivalent_cmd}
-                </div>
-              )}
-            </div>
-          )}
-
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setPreview(null)}
-              disabled={applying}
-            >
-              取消
-            </Button>
-            <Button
-              variant={
-                preview && txnOpDanger.has(preview.op) ? "destructive" : "default"
-              }
-              onClick={() => {
-                // 高风险操作（dist-upgrade）：第一次点击进入二次确认，再点才执行
-                if (preview?.highRisk && !riskConfirmed) {
-                  setRiskConfirmed(true);
-                  return;
-                }
-                void confirmApply();
-              }}
-              disabled={
-                !preview?.txn ||
-                applying ||
-                previewLoading ||
-                preview.txn.changes.length === 0 ||
-                preview.txn.has_essential_removal
-              }
-            >
-              {applying ? (
-                <>
-                  <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
-                </>
-              ) : preview?.txn?.has_essential_removal ? (
-                "已阻止（系统必需包）"
-              ) : preview?.highRisk && !riskConfirmed ? (
-                `再次点击确认${preview?.label ?? "操作"}`
-              ) : (
-                `确认${preview?.label ?? "操作"}`
-              )}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* M3：变更预览弹窗（UI-R1 抽为 PreviewDialog） */}
+      <PreviewDialog
+        preview={preview}
+        loading={previewLoading}
+        error={previewError}
+        applying={applying}
+        riskConfirmed={riskConfirmed}
+        selected={selected}
+        onClose={() => setPreview(null)}
+        onPrimaryClick={() => {
+          // 高风险操作（dist-upgrade）：第一次点击进入二次确认，再点才执行
+          if (preview?.highRisk && !riskConfirmed) {
+            setRiskConfirmed(true);
+            return;
+          }
+          void confirmApply();
+        }}
+      />
 
       {/* 操作结果反馈 */}
       {result && (
@@ -1078,112 +941,32 @@ export default function App() {
         </div>
       )}
 
-      {/* M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出） */}
-      <Dialog open={liveRun !== null} onOpenChange={(o) => !o && setLiveRun(null)}>
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Terminal className="h-4 w-4" />
-              {liveRun?.title}
-              {liveRun?.running && (
-                <Loader2 className="ml-1 h-4 w-4 animate-spin text-muted-foreground" />
-              )}
-            </DialogTitle>
-            <DialogDescription>
-              {liveRun?.running
-                ? "正在提权执行，输出逐行显示…"
-                : liveRun?.status === "done"
-                  ? "操作已完成。"
-                  : "操作失败。请查看输出定位原因。"}
-            </DialogDescription>
-          </DialogHeader>
+      {/* M5：实时输出面板（FR-07，UI-R1 抽为 LiveRunDialog） */}
+      <LiveRunDialog liveRun={liveRun} onClose={() => setLiveRun(null)} />
 
-          <div
-            ref={liveRef}
-            className="h-64 overflow-y-auto rounded bg-neutral-900 p-3 font-mono text-xs leading-relaxed text-neutral-100"
-          >
-            {liveRun && liveRun.lines.length === 0 && liveRun.running ? (
-              <span className="text-neutral-400">等待授权并执行…</span>
-            ) : (
-              (liveRun?.lines ?? []).map((line, i) => (
-                <div key={i} className="whitespace-pre-wrap break-all">
-                  {line}
-                </div>
-              ))
-            )}
-          </div>
+      {/* M6：Busy/LockHeld 等待-取消对话框（FLOW-02，UI-R1 抽为 LockWaitDialog） */}
+      <LockWaitDialog
+        lockWait={lockWait}
+        onClose={() => setLockWait(null)}
+        onRetry={() => {
+          const retry = lockWait?.retry;
+          setLockWait(null);
+          retry?.();
+        }}
+      />
 
-          <DialogFooter>
-            {liveRun?.status === "done" && (
-              <span className="mr-auto flex items-center gap-1 text-sm text-green-700">
-                <CheckCircle2 className="h-4 w-4" /> 完成
-              </span>
-            )}
-            {liveRun?.status === "failed" && (
-              <span className="mr-auto flex items-center gap-1 text-sm text-red-700">
-                <XCircle className="h-4 w-4" /> 失败
-              </span>
-            )}
-            <Button variant="outline" onClick={() => setLiveRun(null)} disabled={liveRun?.running}>
-              {liveRun?.running ? "执行中…" : "关闭"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* M6：Busy/LockHeld 等待-取消对话框（FLOW-02） */}
-      <Dialog open={lockWait !== null} onOpenChange={(o) => !o && setLockWait(null)}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Lock className="h-4 w-4" />
-              {lockWait?.kind === "lockheld"
-                ? "系统包管理锁被占用"
-                : "另一操作正在进行"}
-            </DialogTitle>
-            <DialogDescription>
-              {lockWait?.message}
-              {lockWait?.kind === "lockheld" && lockWait.holder && (
-                <span className="mt-1 block break-all font-mono text-xs">
-                  占用进程：{lockWait.holder}
-                </span>
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setLockWait(null)}>
-              取消操作
-            </Button>
-            <Button
-              onClick={() => {
-                const retry = lockWait?.retry;
-                setLockWait(null);
-                retry?.();
-              }}
-            >
-              <RefreshCw className="mr-1 h-4 w-4" />
-              等待后重试
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* UI-R3：设置面板（US-UIR-02，保存即持久化，下次启动生效） */}
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        settings={settings}
+        onSave={async (next) => {
+          await setSettings(next); // 后端持久化，失败抛错给面板展示
+          setSettingsState(next);
+        }}
+      />
     </div>
   );
-}
-
-/** 字节数格式化（KB/MB/GB） */
-function formatBytes(bytes: number): string {
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} kB`;
-  return `${bytes} B`;
-}
-
-/** 磁盘净变化带符号格式化 */
-function formatDelta(bytes: number): string {
-  if (bytes === 0) return "无变化";
-  const abs = formatBytes(Math.abs(bytes));
-  return bytes > 0 ? `+${abs}` : `−${abs}`;
 }
 
 /** 历史动作是否删除/清理类（红色警示） */

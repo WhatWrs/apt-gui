@@ -189,3 +189,13 @@ export const historySourceLabel: Record<string, string> = {
   "history.log": "系统日志",
   audit: "本工具",
 };
+
+// ---------------------------------------------------------------------------
+// UI-R3：偏好设置（对齐 settings.rs，US-UIR-02）
+// ---------------------------------------------------------------------------
+
+/// UI 偏好设置
+export interface AppSettings {
+  /** 初始视图：all | installed | upgradable（偏好只影响初始视图，不改视图集合） */
+  default_view: ViewFilter;
+}

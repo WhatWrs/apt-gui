@@ -11,6 +11,7 @@ use crate::model::{
     BrokenReport, HistoryEntry, PackageDetail, Page, PackageEntry, SourceRefresh, Transaction,
     TxnOp, WriteError,
 };
+use crate::settings::{AppSettings, SettingsStore};
 
 /// 实时输出事件名（FR-07 / FLOW-01，Rust emit `txn://output` → UI 逐行滚动显示）
 pub(crate) const EVENT_OUTPUT: &str = "txn://output";
@@ -206,6 +207,30 @@ pub fn get_history(state: State<'_, AptBackend>, limit: usize) -> Result<Vec<His
 #[tauri::command]
 pub fn detect_broken(state: State<'_, AptBackend>) -> Result<BrokenReport, String> {
     state.detect_broken()
+}
+
+/// UI-R3 / US-UIR-02：读取 UI 偏好设置。
+///
+/// 轻量读操作（读本地 JSON 文件），同步命令即可。文件缺失/损坏回退默认值。
+#[tauri::command]
+pub fn get_settings(state: State<'_, SettingsStore>) -> AppSettings {
+    state.load()
+}
+
+/// UI-R3 / US-UIR-02：保存 UI 偏好设置。
+///
+/// 校验 `default_view` 取值（白名单），非法值拒绝写入。原子写落盘。
+#[tauri::command]
+pub fn set_settings(
+    state: State<'_, SettingsStore>,
+    settings: AppSettings,
+) -> Result<(), String> {
+    // 白名单校验：只接受三视图取值，避免脏数据污染偏好
+    match settings.default_view.as_str() {
+        "all" | "installed" | "upgradable" => {}
+        other => return Err(format!("非法的默认视图: {other}")),
+    }
+    state.save(&settings)
 }
 
 #[cfg(test)]

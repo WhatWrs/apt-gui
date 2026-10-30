@@ -11,6 +11,7 @@ pub mod lock;
 pub mod model;
 pub mod parser;
 pub mod priv_proxy;
+pub mod settings;
 pub mod txn_parser;
 
 /// M1 冒烟用：验证 Tauri 命令链路正常
@@ -32,6 +33,12 @@ pub fn run() {
             let backend = apt_backend::AptBackend::new(data_dir)
                 .map_err(|e| format!("apt 后端初始化失败：{e}"))?;
             app.manage(backend);
+            // UI-R3：偏好设置存储（与审计同目录，独立轻量状态，零提权）
+            app.manage(settings::SettingsStore::new(
+                app.path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -42,7 +49,9 @@ pub fn run() {
             commands::apply_transaction,
             commands::refresh_lists,
             commands::detect_broken,
-            commands::get_history
+            commands::get_history,
+            commands::get_settings,
+            commands::set_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

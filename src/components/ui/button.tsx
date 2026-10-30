@@ -40,16 +40,19 @@ const buttonVariants = cva(
   }
 )
 
-function Button({
-  className,
-  variant = "default",
-  size = "default",
-  asChild = false,
-  ...props
-}: React.ComponentProps<"button"> &
-  VariantProps<typeof buttonVariants> & {
-    asChild?: boolean
-  }) {
+// Button 必须 forwardRef：Radix 触发器（DropdownMenuTrigger asChild 等）依赖
+// PopperAnchor 拿到底层元素的 ref 来测量定位。缺 forwardRef 时 ref 传不下去，
+// 下拉菜单会被定位到屏幕外（"点不开"的根因，UI-R2 bug）。
+const Button = React.forwardRef<
+  React.ComponentRef<"button">,
+  React.ComponentProps<"button"> &
+    VariantProps<typeof buttonVariants> & {
+      asChild?: boolean
+    }
+>(function Button(
+  { className, variant = "default", size = "default", asChild = false, ...props },
+  ref
+) {
   const Comp = asChild ? Slot.Root : "button"
 
   return (
@@ -57,10 +60,11 @@ function Button({
       data-slot="button"
       data-variant={variant}
       data-size={size}
+      ref={ref}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     />
   )
-}
+})
 
 export { Button, buttonVariants }
