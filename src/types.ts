@@ -69,6 +69,8 @@ export interface Change {
   action: string;
   from_ver: string | null;
   to_ver: string | null;
+  /** 是否为 Essential 包（系统必需包），卸载它 apt 会拒绝 */
+  essential: boolean;
 }
 
 /// 事务对象（对齐 model::Transaction，M4 新增 op / packages）
@@ -82,6 +84,8 @@ export interface Transaction {
   download_bytes: number;
   net_disk_delta: number;
   equivalent_cmd: string | null;
+  /** 变更集是否包含卸载 Essential 包（GUI 拒绝执行） */
+  has_essential_removal: boolean;
   state: TxnState;
 }
 
@@ -89,6 +93,13 @@ export interface Transaction {
 export interface SourceRefresh {
   name: string;
   ok: boolean;
+  detail: string;
+}
+
+/// broken 包检测报告（对齐 model::BrokenReport，NFR-06）
+export interface BrokenReport {
+  has_broken: boolean;
+  broken: string[];
   detail: string;
 }
 

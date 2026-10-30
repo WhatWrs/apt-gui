@@ -1,6 +1,7 @@
 // 前端 ↔ Tauri 命令调用封装（对应 MOD-Core IF-01 / IF-02）
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BrokenReport,
   PackageDetail,
   PackageEntry,
   Page,
@@ -46,4 +47,9 @@ export function applyTransaction(txn: Transaction): Promise<Transaction> {
 /// IF-05：刷新包索引（FR-10，逐源返回结果）
 export function refreshLists(): Promise<SourceRefresh[]> {
   return invoke<SourceRefresh[]>("refresh_lists");
+}
+
+/// IF-07：检测 broken 包（NFR-06 / FLOW-03）
+export function detectBroken(): Promise<BrokenReport> {
+  return invoke<BrokenReport>("detect_broken");
 }

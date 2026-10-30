@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Search, RefreshCw, Loader2, Wrench, Trash2, Database, Layers } from "lucide-react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  Search,
+  RefreshCw,
+  Loader2,
+  Wrench,
+  Trash2,
+  Database,
+  Layers,
+  Terminal,
+  CheckCircle2,
+  XCircle,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -15,6 +27,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   applyTransaction,
+  detectBroken,
   getPackageDetail,
   refreshLists,
   resolveChanges,
@@ -82,6 +95,46 @@ export default function App() {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
 
+  // M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出，非单一转圈）
+  const [liveRun, setLiveRun] = useState<{
+    title: string;
+    lines: string[];
+    running: boolean;
+    status: "running" | "done" | "failed";
+  } | null>(null);
+  const liveRef = useRef<HTMLDivElement>(null);
+  // M5：NFR-06 启动检测 broken 包，检出时顶部提示修复入口
+  const [brokenNotice, setBrokenNotice] = useState<string | null>(null);
+
+  // M5：挂载时注册一次 txn://output 监听，把后端 emit 的每行实时追加到面板。
+  // 同一时刻只允许一个写操作，故单个 liveRun 状态即可安全承接所有事件流。
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    (async () => {
+      const u = await listen<string>("txn://output", (e) => {
+        setLiveRun((prev) =>
+          prev && prev.running
+            ? { ...prev, lines: [...prev.lines, e.payload] }
+            : prev
+        );
+      });
+      if (cancelled) u();
+      else unlisten = u;
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // M5：面板新增行时自动滚动到底部
+  useEffect(() => {
+    if (liveRef.current) {
+      liveRef.current.scrollTop = liveRef.current.scrollHeight;
+    }
+  }, [liveRun?.lines]);
+
   const parentRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<number | undefined>(undefined);
 
@@ -106,6 +159,16 @@ export default function App() {
   // 首次加载全部
   useEffect(() => {
     void load(query, view);
+    // M5：NFR-06 启动检测 broken 包，检出时提示修复入口
+    void detectBroken()
+      .then((report) => {
+        if (report.has_broken) {
+          setBrokenNotice(report.detail);
+        }
+      })
+      .catch(() => {
+        /* 检测失败不阻塞启动 */
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -195,18 +258,33 @@ export default function App() {
     })();
   };
 
-  // M4：刷新包索引（IF-05，逐源反馈）
+  // M4：刷新包索引（IF-05，逐源反馈；M5 起经提权 + 实时输出）
   const doRefresh = async () => {
     setRefreshing(true);
     setRefreshError(null);
     setRefreshResult(null);
+    // M5：打开实时输出面板，采集 apt update 逐行输出
+    setLiveRun({ title: "刷新软件源", lines: [], running: true, status: "running" });
     try {
       const sources = await refreshLists();
       setRefreshResult(sources);
+      setLiveRun((p) =>
+        p ? { ...p, running: false, status: "done" } : p
+      );
       // 源刷新后候选版本可能变化，重载列表
       void load(query, view, false);
     } catch (e) {
       setRefreshError(String(e));
+      setLiveRun((p) =>
+        p
+          ? {
+              ...p,
+              running: false,
+              status: "failed",
+              lines: [...p.lines, "", `[失败] ${String(e)}`],
+            }
+          : p
+      );
     } finally {
       setRefreshing(false);
     }
@@ -215,6 +293,7 @@ export default function App() {
   // M4：清理缓存（clean，豁免预览，直接执行）
   const doClean = async () => {
     setCleaning(true);
+    setLiveRun({ title: "清理缓存", lines: [], running: true, status: "running" });
     try {
       // clean 无变更预览，直接构造一个空事务走 apply（后端 run_clean）
       const txn: Transaction = {
@@ -225,24 +304,49 @@ export default function App() {
         download_bytes: 0,
         net_disk_delta: 0,
         equivalent_cmd: "apt-get clean",
+        has_essential_removal: false,
         state: "pending",
       };
       const done = await applyTransaction(txn);
       setResult(
         done.state === "done" ? "缓存已清理。" : `清理返回状态：${done.state}。`
       );
+      setLiveRun((p) =>
+        p
+          ? {
+              ...p,
+              running: false,
+              status: done.state === "done" ? "done" : "failed",
+              lines: [...p.lines, done.state === "done" ? "[完成] 缓存已清理。" : `[失败] 状态 ${done.state}`],
+            }
+          : p
+      );
     } catch (e) {
       setResult(`清理失败：${String(e)}`);
+      setLiveRun((p) =>
+        p
+          ? { ...p, running: false, status: "failed", lines: [...p.lines, "", `[失败] ${String(e)}`] }
+          : p
+      );
     } finally {
       setCleaning(false);
     }
   };
 
-  // 确认并执行事务（apply_transaction，M3 降权）
+  // 确认并执行事务（M3 降权跑通；M5 经提权 + 实时输出）
   const confirmApply = async () => {
     if (!preview?.txn) return;
     setApplying(true);
     setPreviewError(null);
+    // 确认后立即关闭预览弹窗，转入实时执行面板（避免两弹窗叠加）
+    setPreview(null);
+    // M5：打开实时输出面板，采集 apt 逐行输出（FR-07）
+    setLiveRun({
+      title: `${preview.label}操作`,
+      lines: [],
+      running: true,
+      status: "running",
+    });
     try {
       const done = await applyTransaction(preview.txn);
       setResult(
@@ -250,11 +354,29 @@ export default function App() {
           ? `${preview.label}操作已完成。`
           : `操作返回状态：${done.state}。`
       );
+      setLiveRun((p) =>
+        p
+          ? {
+              ...p,
+              running: false,
+              status: done.state === "done" ? "done" : "failed",
+              lines: [
+                ...p.lines,
+                done.state === "done" ? `[完成] ${preview.label}操作已完成。` : `[失败] 状态 ${done.state}`,
+              ],
+            }
+          : p
+      );
       setPreview(null);
       // 刷新列表状态（安装/卸载/升级后 status 变化）
       void load(query, view, false);
     } catch (e) {
       setPreviewError(String(e));
+      setLiveRun((p) =>
+        p
+          ? { ...p, running: false, status: "failed", lines: [...p.lines, "", `[失败] ${String(e)}`] }
+          : p
+      );
     } finally {
       setApplying(false);
     }
@@ -357,6 +479,14 @@ export default function App() {
           </Button>
         </div>
       </header>
+
+      {/* M5：NFR-06 启动检测 broken 包提示 */}
+      {brokenNotice && (
+        <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800">
+          <span className="font-medium">系统存在未完成的安装状态：</span>
+          {brokenNotice}
+        </div>
+      )}
 
       {/* M4：源刷新结果反馈 */}
       {refreshResult && refreshResult.length > 0 && (
@@ -626,8 +756,18 @@ export default function App() {
                   </thead>
                   <tbody>
                     {preview.txn.changes.map((c, i) => (
-                      <tr key={i} className="border-t">
-                        <td className="px-3 py-2 font-mono text-xs">{c.pkg}</td>
+                      <tr
+                        key={i}
+                        className={cn("border-t", c.essential && "bg-red-50")}
+                      >
+                        <td className="px-3 py-2 font-mono text-xs">
+                          {c.pkg}
+                          {c.essential && (
+                            <span className="ml-2 rounded bg-red-600 px-1 py-0.5 text-[10px] font-semibold text-white">
+                              系统必需
+                            </span>
+                          )}
+                        </td>
                         <td className="px-3 py-2">
                           <span
                             className={cn("text-xs font-medium", changeActionTone[c.action])}
@@ -659,6 +799,23 @@ export default function App() {
                   共 {preview.txn.changes.length} 项变更
                 </span>
               </div>
+
+              {preview.txn.has_essential_removal && (
+                <div className="rounded border border-red-300 bg-red-50 px-3 py-3 text-sm text-red-800">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <XCircle className="h-4 w-4" />
+                    此操作将卸载系统必需包（Essential），可能导致系统无法启动。
+                  </div>
+                  <p className="mt-1">
+                    出于安全考虑，本图形界面不允许卸载系统必需包。
+                    请取消此操作。如确有特殊需要，请改用命令行
+                    <code className="mx-1 rounded bg-red-100 px-1">
+                      sudo apt remove --allow-remove-essential
+                    </code>
+                    并自行承担后果。
+                  </p>
+                </div>
+              )}
 
               {preview.txn.equivalent_cmd && (
                 <div className="rounded bg-muted/60 px-3 py-2 font-mono text-xs">
@@ -692,13 +849,16 @@ export default function App() {
                 !preview?.txn ||
                 applying ||
                 previewLoading ||
-                preview.txn.changes.length === 0
+                preview.txn.changes.length === 0 ||
+                preview.txn.has_essential_removal
               }
             >
               {applying ? (
                 <>
                   <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
                 </>
+              ) : preview?.txn?.has_essential_removal ? (
+                "已阻止（系统必需包）"
               ) : preview?.highRisk && !riskConfirmed ? (
                 `再次点击确认${preview?.label ?? "操作"}`
               ) : (
@@ -715,6 +875,59 @@ export default function App() {
           {result}
         </div>
       )}
+
+      {/* M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出） */}
+      <Dialog open={liveRun !== null} onOpenChange={(o) => !o && setLiveRun(null)}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Terminal className="h-4 w-4" />
+              {liveRun?.title}
+              {liveRun?.running && (
+                <Loader2 className="ml-1 h-4 w-4 animate-spin text-muted-foreground" />
+              )}
+            </DialogTitle>
+            <DialogDescription>
+              {liveRun?.running
+                ? "正在提权执行，输出逐行显示…"
+                : liveRun?.status === "done"
+                  ? "操作已完成。"
+                  : "操作失败。请查看输出定位原因。"}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div
+            ref={liveRef}
+            className="h-64 overflow-y-auto rounded bg-neutral-900 p-3 font-mono text-xs leading-relaxed text-neutral-100"
+          >
+            {liveRun && liveRun.lines.length === 0 && liveRun.running ? (
+              <span className="text-neutral-400">等待授权并执行…</span>
+            ) : (
+              (liveRun?.lines ?? []).map((line, i) => (
+                <div key={i} className="whitespace-pre-wrap break-all">
+                  {line}
+                </div>
+              ))
+            )}
+          </div>
+
+          <DialogFooter>
+            {liveRun?.status === "done" && (
+              <span className="mr-auto flex items-center gap-1 text-sm text-green-700">
+                <CheckCircle2 className="h-4 w-4" /> 完成
+              </span>
+            )}
+            {liveRun?.status === "failed" && (
+              <span className="mr-auto flex items-center gap-1 text-sm text-red-700">
+                <XCircle className="h-4 w-4" /> 失败
+              </span>
+            )}
+            <Button variant="outline" onClick={() => setLiveRun(null)} disabled={liveRun?.running}>
+              {liveRun?.running ? "执行中…" : "关闭"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

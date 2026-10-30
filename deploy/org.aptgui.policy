@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/policyconfig.dtd">
+
+<!--
+  APT 图形化包管理器 · polkit action（对应系分 OI-04 / FR-09 / DEC-03）
+
+  单一 action：org.aptgui.manage-packages
+  用途：普通用户经 pkexec 拉起 PrivHelper（apt-gui-helper）以 root 执行写操作。
+  授权粒度：每事务一次管理员授权（auth_admin），helper 会话内不缓存 root（OI-04）。
+
+  安全：PrivHelper 只接受结构化参数（--op / --pkg），白名单校验，
+  不接受前端传入的原始命令字符串（TR-04）。本 policy 不授予通用 root，
+  仅放行 apt-gui-helper 这一个白名单执行体。
+-->
+<policyconfig>
+  <vendor>Apt GUI Project</vendor>
+  <vendor_url>https://example.invalid/apt-gui</vendor_url>
+
+  <action id="org.aptgui.manage-packages">
+    <description>Manage system packages</description>
+    <description xml:lang="zh_CN">管理系统软件包</description>
+    <message>Authentication is required to install, remove, or update packages.</message>
+    <message xml:lang="zh_CN">需要管理员授权才能安装、卸载或更新软件包。</message>
+    <icon_name>system-software-install</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <!-- 未显式声明的注解保持为空；不授予持久授权，强制每次询问 -->
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/apt-gui-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

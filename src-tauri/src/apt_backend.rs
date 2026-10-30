@@ -18,8 +18,10 @@ use std::sync::Arc;
 use crate::backend::{validate_pkg_names, Backend, ViewFilter};
 use crate::index::PackageIndex;
 use crate::model::{
-    PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState,
+    BrokenReport, PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction,
+    TxnOp, TxnState,
 };
+use crate::priv_proxy;
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 
 /// apt 后端，持有一个只读索引
@@ -117,6 +119,7 @@ impl Backend for AptBackend {
             txn_id,
             op,
             packages: packages.to_vec(),
+            has_essential_removal: Transaction::compute_has_essential_removal(&parsed.changes),
             changes: parsed.changes,
             download_bytes: parsed.download_bytes,
             net_disk_delta: parsed.net_disk_delta,
@@ -125,11 +128,15 @@ impl Backend for AptBackend {
         })
     }
 
-    fn apply_transaction(&self, txn: &Transaction) -> Result<Transaction, String> {
+    fn apply_transaction(
+        &self,
+        txn: &Transaction,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<Transaction, String> {
         // 直接用事务记录的操作类型与原始包名执行（不再从变更集反推），
         // 对齐 DEC-05"apply 用用户确认的操作"。clean 豁免预览，直接执行。
         if txn.op.is_preview_exempt() {
-            return self.run_clean();
+            return self.run_clean(on_output);
         }
         if txn.changes.is_empty() {
             return Err("事务没有变更，无可执行".into());
@@ -138,60 +145,59 @@ impl Backend for AptBackend {
         // —— Q6 一致性校验：re-resolve 并与 pending 对比 ——
         self.re_resolve_guard(txn)?;
 
-        // 执行：apt-get {op} -y {packages}
-        let mut cmd = Self::apt_cmd();
-        cmd.arg(txn.op.to_string())
-            .arg("-y")
-            .args(&txn.packages)
-            .stdin(std::process::Stdio::null());
-        let out = cmd.output().map_err(|e| format!("执行 apt 失败: {e}"))?;
+        // —— NFR-06：执行前再检一次 broken，防止在损坏状态下继续写 ——
+        let broken = self.detect_broken()?;
+        if broken.has_broken {
+            return Err(format!(
+                "检测到 broken packages，已拒绝执行。请先修复：{}",
+                broken.detail
+            ));
+        }
+
+        // —— 提权执行（FR-09 / BR-05）：经 pkexec 拉起 helper，root 跑 apt ——
+        // 实时输出逐行经 on_output 回调（命令层转 txn://output 事件）。
+        priv_proxy::execute_privileged(&txn.op.to_string(), &txn.packages, |line| {
+            on_output(line)
+        })?;
 
         let mut result = txn.clone();
-        if out.status.success() {
-            result.state = TxnState::Done;
-            Ok(result)
-        } else {
-            result.state = TxnState::Failed;
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            Err(format!("apt 执行失败: {}", stderr.trim()))
-        }
+        result.state = TxnState::Done;
+        Ok(result)
     }
 
     /// 刷新包索引（IF-05，AC-FR10-01）：`apt update`，逐源返回结果。
     ///
     /// 解析 apt update 输出，按源拆分成功/失败/耗时。M4 降权执行（可能权限受限）。
-    fn refresh_lists(&self) -> Result<Vec<SourceRefresh>, String> {
-        let mut cmd = Self::apt_cmd();
-        cmd.arg("update")
-            .arg("-o")
-            .arg("Dir::Etc::sourcelist=/dev/null")
-            .arg("-o")
-            .arg("Dir::Etc::sourceparts=/etc/apt/sources.list.d")
-            .stdin(std::process::Stdio::null());
+    fn refresh_lists(
+        &self,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<Vec<SourceRefresh>, String> {
         let start = std::time::Instant::now();
-        let out = cmd.output().map_err(|e| format!("执行 apt update 失败: {e}"))?;
+        let mut collected: Vec<String> = Vec::new();
+        // apt update 经提权执行（写 /var/lib/apt/lists 需 root）。
+        // 实时输出既逐行回调给 UI，也收集起来用于逐源解析。
+        let result = priv_proxy::execute_privileged("update", &[], |line| {
+            collected.push(line.to_string());
+            on_output(line);
+        });
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        let output = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let sources = parse_update_output(&output, elapsed_ms, out.status.success());
+        // update 即使某源失败（Err:），apt 退出码也可能非 0；此时 execute_privileged 返回 Err。
+        // 但我们仍想展示逐源结果，故统一按"收集到的输出"解析，并把整体 ok 定为执行是否成功。
+        let overall_ok = result.is_ok();
+        let output = collected.join("\n");
+        let sources = parse_update_output(&output, elapsed_ms, overall_ok);
         Ok(sources)
+    }
+
+    fn detect_broken(&self) -> Result<BrokenReport, String> {
+        AptBackend::detect_broken(self)
     }
 }
 
 impl AptBackend {
-    /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`。
-    fn run_clean(&self) -> Result<Transaction, String> {
-        let mut cmd = Self::apt_cmd();
-        cmd.arg("clean").stdin(std::process::Stdio::null());
-        let out = cmd.output().map_err(|e| format!("执行 apt clean 失败: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            return Err(format!("apt clean 失败: {}", stderr.trim()));
-        }
-        Ok(Transaction {
+    /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`，经提权执行。
+    fn run_clean(&self, on_output: &mut dyn FnMut(&str)) -> Result<Transaction, String> {
+        let txn = Transaction {
             txn_id: crate::commands::new_txn_id(),
             op: TxnOp::Clean,
             packages: Vec::new(),
@@ -199,8 +205,38 @@ impl AptBackend {
             download_bytes: 0,
             net_disk_delta: 0,
             equivalent_cmd: Some("apt-get clean".to_string()),
-            state: TxnState::Done,
-        })
+            has_essential_removal: false,
+            state: TxnState::Pending,
+        };
+        // clean 不需要变更集；直接经提权执行，实时输出透传。
+        priv_proxy::execute_privileged(&txn.op.to_string(), &txn.packages, |line| {
+            on_output(line)
+        })?;
+        let mut result = txn;
+        result.state = TxnState::Done;
+        Ok(result)
+    }
+
+    /// NFR-06：检测 broken 包（IF-07 detect_broken / FLOW-03）。
+    ///
+    /// **直接读 `/var/lib/dpkg/status`**（权限 0644，普通用户可读），逐个包解析
+    /// `Status:` 字段判定是否处于"未正常安装"的中间态。
+    ///
+    /// 为什么不用 `dpkg --audit`：该命令启动时会检查 dpkg 数据库目录的锁文件
+    /// `/var/lib/dpkg/lock`（权限 0640 root:root），普通用户读不到即报
+    /// `Permission denied`（实测退出码 2）。而 status 文件本身是 0644，只读解析
+    /// 无需锁也无需提权——检测保持零提权、零授权弹框，与"写操作才提权"边界一致。
+    ///
+    /// 判定语义对齐 dpkg 状态模型：`Status: <want> <flag> <status>` 三字段，
+    /// 凡 want=`install` 且第三字段不是 `installed` 的中间态（unpacked /
+    /// half-configured / half-installed / triggers-pending / triggers-awaited /
+    /// config-files 等）即视为 broken（这些正是 `dpkg --audit` 会报告的）。
+    pub fn detect_broken(&self) -> Result<BrokenReport, String> {
+        let contents =
+            std::fs::read_to_string("/var/lib/dpkg/status").map_err(|e| {
+                format!("读取 /var/lib/dpkg/status 失败: {e}")
+            })?;
+        Ok(parse_broken_status(&contents))
     }
 
     /// Q6 一致性：apply 前重新 resolve 并与 pending 的变更集 diff。
@@ -275,5 +311,181 @@ pub fn debian_arch() -> &'static str {
         "x86" => "i386",
         "arm" => "armhf",
         other => other,
+    }
+}
+
+/// 解析 `/var/lib/dpkg/status` 文件内容为 [`BrokenReport`]（NFR-06）。
+///
+/// 纯函数，便于单测。逐个包 `Status:` 三字段判定，仅把**安装/解包/配置到一半**
+/// 的中间态视为阻塞性 broken（见 [`is_broken_status`]）。`config-files` 残留
+/// 记录不拦截（apt 能自己处理，误拦会打扰正常使用）。
+fn parse_broken_status(contents: &str) -> BrokenReport {
+    let mut broken: Vec<String> = Vec::new();
+    // 逐块扫描：`Package:` 起始记录，`Status:` 记录状态，空行结束记录
+    let mut cur_pkg: Option<String> = None;
+    let mut cur_status: Option<&str> = None;
+
+    for line in contents.lines() {
+        if line.trim().is_empty() {
+            // 记录结束：结算上一个包
+            if let (Some(name), Some(status)) = (cur_pkg.take(), cur_status.take()) {
+                if is_broken_status(status) {
+                    broken.push(name);
+                }
+            }
+            continue;
+        }
+        let Some((field, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        match field {
+            "Package" => {
+                // 前一条记录若未以空行结算（文件末尾），先结算
+                if let (Some(name), Some(status)) = (cur_pkg.take(), cur_status.take()) {
+                    if is_broken_status(status) {
+                        broken.push(name);
+                    }
+                }
+                cur_pkg = Some(value.to_string());
+                cur_status = None;
+            }
+            "Status" => cur_status = Some(value),
+            _ => {}
+        }
+    }
+    // 文件末尾未以空行结束的最后一条记录
+    if let (Some(name), Some(status)) = (cur_pkg.take(), cur_status.take()) {
+        if is_broken_status(status) {
+            broken.push(name);
+        }
+    }
+
+    if broken.is_empty() {
+        return BrokenReport::clean("未检出 broken 包，系统状态正常。");
+    }
+    BrokenReport {
+        has_broken: true,
+        broken,
+        detail: "存在未完成安装的包，建议执行「dpkg --configure -a」或「apt --fix-broken install」修复（走提权流程）。".into(),
+    }
+}
+
+/// 判断 `Status: <want> <flag> <status>` 是否为**真正阻塞写操作**的 broken 态。
+///
+/// 只把"安装到一半、文件系统可能不一致"的中间态视为阻塞性 broken：
+/// `unpacked` / `half-installed` / `half-configured` / `triggers-pending` /
+/// `triggers-awaited`。这些状态下继续写 apt 有撞库/状态不一致风险，必须拦。
+///
+/// **特意排除 `config-files`**（want=install 但文件已全部移除的残留记录）：
+/// dpkg 数据库里常见这种孤儿记录（如安装被中断、源里已无此包），它**不影响**
+/// apt 写操作——实测 `apt-get -s autoremove` 遇 `install ok config-files` 仍正常
+/// （退出码 0），apt 能自己处理。把它当 broken 会误伤正常使用（用户看到的
+/// 正是"明明没问题却报错"）。`dpkg --audit` 会报 config-files 属完整性检查的
+/// 保守行为，但我们的 NFR-06 语义是"写前拦截真 broken"，不应跟着它误报。
+///
+/// 用**显式中间态白名单**（而非"非 installed 即 broken"）判断，安全且防误伤。
+fn is_broken_status(status: &str) -> bool {
+    let mut parts = status.split_whitespace();
+    let want = parts.next();
+    let state = parts.nth(1); // 跳过 flag，取第三字段
+    if want != Some("install") {
+        return false; // 仅 want=install 才可能是"试图安装但未完成"
+    }
+    match state {
+        Some("unpacked"
+        | "half-installed"
+        | "half-configured"
+        | "triggers-pending"
+        | "triggers-awaited") => true,
+        // installed（正常）、config-files（无害残留）、其他/缺失 → 不拦
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn empty_status_is_clean() {
+        let r = parse_broken_status("");
+        assert!(!r.has_broken);
+        assert!(r.broken.is_empty());
+    }
+
+    #[test]
+    fn normal_installed_is_clean() {
+        // 正常安装的包不报
+        let r = parse_broken_status(
+            "Package: libfoo\nVersion: 1.0\nStatus: install ok installed\n\n",
+        );
+        assert!(!r.has_broken);
+    }
+
+    #[test]
+    fn normal_uninstalled_configfiles_is_clean() {
+        // 已正常卸载、仅留配置文件（want=deinstall）不报
+        let r = parse_broken_status(
+            "Package: libfoo\nStatus: deinstall ok config-files\n\n",
+        );
+        assert!(!r.has_broken);
+    }
+
+    #[test]
+    fn install_want_configfiles_residue_is_clean() {
+        // 回归：真实系统常见的 `install ok config-files`（want=install 但文件已
+        // 全部移除的孤儿残留，如 motrix-turbo）——不阻塞写操作，不得报 broken。
+        // 这是此前"明明没问题却报错"的根因。
+        let r = parse_broken_status(
+            "Package: motrix-turbo\nStatus: install ok config-files\n\n",
+        );
+        assert!(!r.has_broken, "config-files 残留不应判为 broken");
+    }
+
+    #[test]
+    fn half_configured_is_broken() {
+        let r = parse_broken_status(
+            "Package: libfoo\nStatus: install ok half-configured\n\n",
+        );
+        assert!(r.has_broken);
+        assert_eq!(r.broken, vec!["libfoo"]);
+    }
+
+    #[test]
+    fn multiple_broken_packages() {
+        let r = parse_broken_status(
+            "Package: pkg-a\nStatus: install ok half-installed\n\n\
+             Package: pkg-b\nStatus: install ok unpacked\n\n\
+             Package: pkg-c\nStatus: install ok triggers-pending\n\n\
+             Package: ok\nStatus: install ok installed\n\n",
+        );
+        assert!(r.has_broken);
+        assert_eq!(r.broken, vec!["pkg-a", "pkg-b", "pkg-c"]);
+    }
+
+    #[test]
+    fn no_status_field_ignored() {
+        // lists 风格记录没有 Status，不应误报
+        let r = parse_broken_status("Package: foo\nVersion: 1.0\n\n");
+        assert!(!r.has_broken);
+    }
+
+    #[test]
+    fn status_without_install_want_not_broken() {
+        // want 非 install（如已卸载的 not-installed）不报
+        let r = parse_broken_status(
+            "Package: libfoo\nStatus: deinstall ok not-installed\n\n",
+        );
+        assert!(!r.has_broken);
+    }
+
+    /// 对真实 `/var/lib/dpkg/status` 跑完整 `detect_broken()` 路径，
+    /// 验证不再有 `dpkg --audit` 的锁文件 Permission denied（回归）。
+    /// 该方法不依赖索引，用空索引构造实例即可。非 dpkg 环境忽略。
+    #[test]
+    #[ignore = "需要真实 /var/lib/dpkg/status"]
+    fn real_system_detect_broken_no_permission_error() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let r = backend.detect_broken().expect("detect_broken 不应失败");
+        assert!(!r.has_broken || !r.broken.is_empty());
     }
 }

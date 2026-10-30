@@ -170,6 +170,9 @@ fn parse_change_line(line: &str) -> Option<Change> {
         action: final_action.to_string(),
         from_ver,
         to_ver,
+        // essential 由 parse_dry_run 依据 "essential packages will be removed"
+        // 警告段统一标记，此处默认 false。
+        essential: false,
     })
 }
 
@@ -192,11 +195,60 @@ pub fn parse_dry_run(output: &str) -> DryRunResult {
         }
     }
 
+    // 依据 "essential packages will be removed" 警告段标记 Essential 包
+    let essential = parse_essential_packages(output);
+    if !essential.is_empty() {
+        for c in changes.iter_mut() {
+            if essential.contains(&c.pkg) {
+                c.essential = true;
+            }
+        }
+    }
+
     DryRunResult {
         changes,
         download_bytes,
         net_disk_delta,
     }
+}
+
+/// 从 dry-run 输出提取"将被卸载的 Essential 包名"集合（LC_ALL=C 下的英文输出）。
+///
+/// apt 在变更集含 Essential 包时会输出（卸载/清除/autoremove 场景）：
+/// ```text
+/// WARNING: The following essential packages will be removed.
+/// This should NOT be done unless you know exactly what you are doing!
+///   bash
+/// ```
+/// 信号行固定，其后缩进的行是包名（一个/多个）。我们据此识别 Essential 包，
+/// 供前端预览阶段拦阻（GUI 不提供 `--allow-remove-essential` 绕过）。
+fn parse_essential_packages(output: &str) -> std::collections::HashSet<String> {
+    const SIG: &str = "WARNING: The following essential packages will be removed.";
+    let mut set = std::collections::HashSet::new();
+    let lines: Vec<&str> = output.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() != SIG {
+            continue;
+        }
+        // 信号行之后是先导说明行（非缩进），再跟缩进的包名列表（2 空格开头）。
+        // 跳过说明行，收集后续所有缩进行的包名；遇空行或非缩进行终止。
+        for next in lines[i + 1..].iter() {
+            if next.is_empty() {
+                break;
+            }
+            if next.starts_with("  ") {
+                for name in next.split_whitespace() {
+                    set.insert(name.to_string());
+                }
+            } else if set.is_empty() {
+                // 尚未收集到任何包名 → 说明行，跳过
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
+    set
 }
 
 /// 由操作类型 + 包名列表构造"等效命令"（FR-12，M3 展示用）
@@ -367,6 +419,31 @@ Remv bash [5.2.37-2+b10]";
         assert_eq!(r.changes[0].from_ver.as_deref(), Some("1.1.1"));
         // 用户请求的包 bash 在最后
         assert_eq!(r.changes[2].pkg, "bash");
+    }
+
+    #[test]
+    fn marks_essential_package_in_remove() {
+        // 真实采样：LC_ALL=C 下 remove bash，警告段列出 essential 包
+        let out = "\
+The following packages will be REMOVED:
+  apm apm-store bash
+WARNING: The following essential packages will be removed.
+This should NOT be done unless you know exactly what you are doing!
+  bash
+Remv apm-store [1.1.1]
+Remv apm [1.3.4.0]
+Remv bash [5.2.37-2+b10]";
+        let r = parse_dry_run(out);
+        let by_name = |n: &str| r.changes.iter().find(|c| c.pkg == n).unwrap();
+        assert!(!by_name("apm-store").essential, "普通包不标 essential");
+        assert!(by_name("bash").essential, "bash 是 essential 应标记");
+    }
+
+    #[test]
+    fn essential_flag_false_without_warning() {
+        let out = "Remv apm-store [1.1.1]\nRemv apm [1.3.4.0]";
+        let r = parse_dry_run(out);
+        assert!(r.changes.iter().all(|c| !c.essential));
     }
 
     #[test]

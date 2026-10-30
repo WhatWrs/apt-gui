@@ -170,6 +170,9 @@ pub struct Change {
     pub from_ver: Option<String>,
     /// 目标版本（若适用，否则 None）
     pub to_ver: Option<String>,
+    /// 是否为 Essential 包（系统必需包）。卸载它 apt 会拒绝并需
+    /// `--allow-remove-essential` 绕过，GUI 不提供绕过，预览即拦（见 FR-11 安全）。
+    pub essential: bool,
 }
 
 /// 事务对象（DATA-03）
@@ -190,7 +193,19 @@ pub struct Transaction {
     pub net_disk_delta: i64,
     /// 等效命令（FR-12 同源展示用，M3 可空）
     pub equivalent_cmd: Option<String>,
+    /// 变更集是否包含卸载 Essential 包（系统必需包）。为 true 时前端必须
+    /// 红色告警并拒绝执行（GUI 不提供 `--allow-remove-essential` 绕过）。
+    pub has_essential_removal: bool,
     pub state: TxnState,
+}
+
+impl Transaction {
+    /// 由变更集派生：是否存在对 Essential 包的卸载/清除。
+    pub fn compute_has_essential_removal(changes: &[Change]) -> bool {
+        changes.iter().any(|c| {
+            c.essential && matches!(c.action.as_str(), "remove" | "purge")
+        })
+    }
 }
 
 impl Transaction {
@@ -220,6 +235,39 @@ pub struct SourceRefresh {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+/// broken 包检测报告（对应系分 IF-07 detect_broken / NFR-06 / FLOW-03）
+///
+/// 发行版中立：`broken` 为检出有问题的包名列表，`detail` 为人类可读说明。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrokenReport {
+    /// 是否有 broken 包（待修复）
+    pub has_broken: bool,
+    /// 被检出的包名（可为空，仍可能 has_broken 因 dpkg 输出非包名行）
+    pub broken: Vec<String>,
+    /// 人类可读说明（含建议修复入口文案）
+    pub detail: String,
+}
+
+impl BrokenReport {
+    /// 无问题
+    pub fn clean(detail: impl Into<String>) -> Self {
+        Self {
+            has_broken: false,
+            broken: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    /// 有 broken 包
+    pub fn broken(detail: impl Into<String>) -> Self {
+        Self {
+            has_broken: true,
+            broken: Vec::new(),
+            detail: detail.into(),
+        }
+    }
 }
 
 /// 错误载荷（DATA-05，跨 IPC 传递，对齐 DEC-06）

@@ -3,11 +3,16 @@
 //! 只做：参数校验、调用 Backend、序列化返回。
 //! 不含任何 apt 细节（apt 细节在 AptBackend）。
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::apt_backend::AptBackend;
 use crate::backend::{is_valid_pkg_name, Backend, ViewFilter};
-use crate::model::{PackageDetail, Page, PackageEntry, SourceRefresh, Transaction, TxnOp};
+use crate::model::{
+    BrokenReport, PackageDetail, Page, PackageEntry, SourceRefresh, Transaction, TxnOp,
+};
+
+/// 实时输出事件名（FR-07 / FLOW-01，Rust emit `txn://output` → UI 逐行滚动显示）
+pub(crate) const EVENT_OUTPUT: &str = "txn://output";
 
 /// 前端传入的视图筛选字符串 → ViewFilter 枚举
 fn parse_view_filter(s: &str) -> ViewFilter {
@@ -106,29 +111,52 @@ pub async fn resolve_changes(
 }
 
 /// IF-05：刷新包索引（FR-10，逐源返回结果）。
+///
+/// 经提权执行（写 lists 需 root）；实时输出逐行 emit `txn://output`。
 #[tauri::command]
-pub async fn refresh_lists(state: State<'_, AptBackend>) -> Result<Vec<SourceRefresh>, String> {
+pub async fn refresh_lists(
+    state: State<'_, AptBackend>,
+    app: AppHandle,
+) -> Result<Vec<SourceRefresh>, String> {
     let backend = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.refresh_lists())
-        .await
-        .map_err(|e| format!("刷新任务失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.refresh_lists(&mut |line: &str| {
+            let _ = app.emit(EVENT_OUTPUT, line);
+        })
+    })
+    .await
+    .map_err(|e| format!("刷新任务失败: {e}"))?
 }
 
-/// IF-04：执行已确认的事务（M3 降权跑通，提权留 M5）
+/// IF-04：执行已确认的事务（M5 起经提权 + 实时反馈）。
 ///
 /// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）。
+/// 实时输出逐行 emit `txn://output`（FR-07）。
 #[tauri::command]
 pub async fn apply_transaction(
     state: State<'_, AptBackend>,
+    app: AppHandle,
     txn: Transaction,
 ) -> Result<Transaction, String> {
     if !is_valid_pkg_name(&txn.txn_id) && !txn.txn_id.starts_with("txn-") {
         return Err("非法的事务 id".into());
     }
     let backend = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.apply_transaction(&txn))
-        .await
-        .map_err(|e| format!("执行任务失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.apply_transaction(&txn, &mut |line: &str| {
+            let _ = app.emit(EVENT_OUTPUT, line);
+        })
+    })
+    .await
+    .map_err(|e| format!("执行任务失败: {e}"))?
+}
+
+/// IF-07：检测 broken 包（NFR-06 / FLOW-03）。
+///
+/// 启动及写操作前调用；检出 broken 时前端应提示修复入口，拒绝新写事务。
+#[tauri::command]
+pub fn detect_broken(state: State<'_, AptBackend>) -> Result<BrokenReport, String> {
+    state.detect_broken()
 }
 
 #[cfg(test)]
