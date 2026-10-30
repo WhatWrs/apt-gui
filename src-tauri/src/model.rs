@@ -290,3 +290,104 @@ impl ErrorPayload {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// M6：写操作结构化错误（FLOW-01 / FLOW-02 / IF-04）
+//
+// 写接口（apply_transaction / refresh_lists）在锁协调后可返回结构化错误，
+// 让前端能区分「Busy（本工具另一写操作）」「LockHeld（外部进程持锁）」
+// 「PreviewDrifted（预览后系统状态变化）」与「真实执行失败」，分别给不同的
+// UI（等待/取消对话框、回到预览二次确认、失败提示）。
+//
+// 用 `serde(tag="kind", rename_all="lowercase")` 序列化为
+// `{kind:"busy"}` / `{kind:"lockheld", holder}` 等，前端按 kind 分支；
+// 旧的 `setError(String(e))` 仍能字符串化（Tauri 会把 Err 转成可显示串）。
+// ---------------------------------------------------------------------------
+
+/// 写操作的结构化错误（发行版中立，M6 新增）
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WriteError {
+    /// 本工具另一写操作正持有全局事务锁（不排队，立即拒绝）
+    Busy,
+    /// 外部进程（unattended-upgrades 等）正占用 dpkg/apt 锁
+    LockHeld {
+        /// 持锁进程名（如 unattended-upgrades）
+        holder: String,
+    },
+    /// 预览后系统状态已变化，re-resolve 与 pending 变更集不一致
+    PreviewDrifted,
+    /// 真实执行失败
+    Failed {
+        /// 面向用户的错误信息
+        message: String,
+    },
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "另一操作正在进行，请稍后再试"),
+            Self::LockHeld { holder } => {
+                write!(f, "系统包管理锁被外部进程占用：{holder}")
+            }
+            Self::PreviewDrifted => {
+                write!(f, "预览后系统状态可能已变化，请重新预览")
+            }
+            Self::Failed { message } => write!(f, "{message}"),
+        }
+    }
+}
+
+impl From<WriteError> for String {
+    fn from(e: WriteError) -> String {
+        e.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M6：历史（FR-08 / DATA-04 / IF-06）
+//
+// history.log 为用户可见历史主源；AuditRecord 为自建运行审计（持久化到应用
+// 数据目录，脱敏后追加写入）。二者合并后由 get_history 按时间倒序返回。
+// 类型保持发行版中立（NFR-10 / OI-06），不内嵌 apt 专有字段。
+// ---------------------------------------------------------------------------
+
+/// 历史条目（IF-06 get_history 的输出承载，发行版中立）
+///
+/// `source` 标记来源：`history.log`（系统 apt 日志）或 `audit`（本工具自建审计）。
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    /// 时间戳（ISO 或 history.log 的 `YYYY-MM-DD HH:MM:SS`）
+    pub ts: String,
+    /// 发起者（`history.log` 的 Requested-By；AuditRecord 的 actor）
+    pub actor: String,
+    /// 动作（install / remove / purge / upgrade / downgrade / update / clean …）
+    pub op: String,
+    /// 目标包名
+    pub pkg: String,
+    /// 版本变化摘要（如 `4.1.0.1346 → 4.1.0.1417`；新装则仅新版本）
+    pub version: String,
+    /// 来源：`history.log` | `audit`
+    pub source: String,
+}
+
+/// 运行期审计记录（DATA-04，M6 持久化到应用数据目录）
+///
+/// 每次 apply 进入执行段后落一条（成功 + 失败均落，失败带 error_code）。
+/// Busy / LockHeld / PreviewDrifted 不落——那些不是"执行过"。
+/// 写入前经 [`crate::audit::redact`] 脱敏。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub txn_id: String,
+    /// 时间戳（纳秒级系统时间，ISO 格式）
+    pub ts: String,
+    /// 发起者（当前为 GUI，占位）
+    pub actor: String,
+    /// 操作类型（op.to_string()）
+    pub op: String,
+    /// done | failed
+    pub result: String,
+    /// 失败时的错误码/信息（成功为 None）
+    pub error_code: Option<String>,
+}

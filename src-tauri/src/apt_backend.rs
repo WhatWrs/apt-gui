@@ -12,14 +12,18 @@
 //! `apply_transaction` 本期**不提权**：以普通用户 fork `apt-get` 实际执行，
 //! 真实装/卸可能因缺 root 而失败，但流程、错误码完整。提权在 M5 引入。
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::audit::AuditStore;
 use crate::backend::{validate_pkg_names, Backend, ViewFilter};
+use crate::history::parse_history_log;
 use crate::index::PackageIndex;
+use crate::lock::LockGuard;
 use crate::model::{
-    BrokenReport, PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction,
-    TxnOp, TxnState,
+    AuditRecord, BrokenReport, HistoryEntry, PackageDetail, PackageEntry, Page, PackageStatus,
+    SourceRefresh, Transaction, TxnOp, TxnState, WriteError,
 };
 use crate::priv_proxy;
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
@@ -28,11 +32,18 @@ use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 #[derive(Clone)]
 pub struct AptBackend {
     index: Arc<PackageIndex>,
+    /// 应用层全局事务锁（M6-1），覆盖 apply/refresh/clean 的执行段
+    lock: LockGuard,
+    /// 自建运行审计（M6-3），持久化到应用数据目录
+    audit: AuditStore,
 }
 
 impl AptBackend {
-    /// 从真实文件系统构建
-    pub fn new() -> Result<Self, String> {
+    /// 从真实文件系统构建。
+    ///
+    /// `data_dir`：应用数据目录（Linux 下 `~/.local/share/<identifier>/`），
+    /// 审计记录持久化于此（用户运行期可写，**不需要 root**）。
+    pub fn new(data_dir: PathBuf) -> Result<Self, String> {
         let index = PackageIndex::from_fs(
             "/var/lib/dpkg/status",
             "/var/lib/apt/lists",
@@ -40,6 +51,8 @@ impl AptBackend {
         )?;
         Ok(Self {
             index: Arc::new(index),
+            lock: LockGuard::default(),
+            audit: AuditStore::new(data_dir),
         })
     }
 
@@ -49,9 +62,26 @@ impl AptBackend {
         status: Vec<crate::parser::RawPackage>,
         lists: Vec<crate::parser::RawPackage>,
     ) -> Self {
+        let dir = std::env::temp_dir().join(format!("aptgui-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
         Self {
             index: Arc::new(PackageIndex::from_raw(status, lists)),
+            lock: LockGuard::default(),
+            audit: AuditStore::new(dir),
         }
+    }
+
+    /// 落一条审计记录（成败均落，失败带错误码）。失败不阻断主流程，仅记录。
+    fn audit(&self, txn_id: &str, actor: &str, op: &str, result: &str, error_code: Option<String>) {
+        let rec = AuditRecord {
+            txn_id: txn_id.to_string(),
+            ts: crate::commands::now_iso(),
+            actor: actor.to_string(),
+            op: op.to_string(),
+            result: result.to_string(),
+            error_code,
+        };
+        let _ = self.audit.record(&rec);
     }
 
     /// 构造 apt-get 命令（数组传参，禁 shell；强制 LC_ALL=C）
@@ -132,47 +162,50 @@ impl Backend for AptBackend {
         &self,
         txn: &Transaction,
         on_output: &mut dyn FnMut(&str),
-    ) -> Result<Transaction, String> {
+    ) -> Result<Transaction, WriteError> {
         // 直接用事务记录的操作类型与原始包名执行（不再从变更集反推），
         // 对齐 DEC-05"apply 用用户确认的操作"。clean 豁免预览，直接执行。
         if txn.op.is_preview_exempt() {
-            return self.run_clean(on_output);
+            return self.run_clean(txn, on_output);
         }
         if txn.changes.is_empty() {
-            return Err("事务没有变更，无可执行".into());
+            return Err(WriteError::Failed {
+                message: "事务没有变更，无可执行".into(),
+            });
         }
 
-        // —— Q6 一致性校验：re-resolve 并与 pending 对比 ——
-        self.re_resolve_guard(txn)?;
+        // —— Q6 一致性校验：re-resolve 并与 pending 对比（不持锁，见 FLOW-01 两阶段）——
+        self.re_resolve_guard(txn)
+            .map_err(|e| WriteError::Failed { message: e })?;
 
         // —— NFR-06：执行前再检一次 broken，防止在损坏状态下继续写 ——
-        let broken = self.detect_broken()?;
+        let broken = self
+            .detect_broken()
+            .map_err(|e| WriteError::Failed { message: e })?;
         if broken.has_broken {
-            return Err(format!(
-                "检测到 broken packages，已拒绝执行。请先修复：{}",
-                broken.detail
-            ));
+            return Err(WriteError::Failed {
+                message: format!(
+                    "检测到 broken packages，已拒绝执行。请先修复：{}",
+                    broken.detail
+                ),
+            });
         }
 
-        // —— 提权执行（FR-09 / BR-05）：经 pkexec 拉起 helper，root 跑 apt ——
-        // 实时输出逐行经 on_output 回调（命令层转 txn://output 事件）。
-        priv_proxy::execute_privileged(&txn.op.to_string(), &txn.packages, |line| {
-            on_output(line)
-        })?;
-
-        let mut result = txn.clone();
-        result.state = TxnState::Done;
-        Ok(result)
+        // —— M6 两阶段锁：探测外部持锁（不持锁）→ 取全局锁 → 提权执行 → 落审计 → 释放 ——
+        self.run_write_locked(&txn.op.to_string(), &txn.packages, txn, on_output)
     }
 
     /// 刷新包索引（IF-05，AC-FR10-01）：`apt update`，逐源返回结果。
     ///
-    /// 解析 apt update 输出，按源拆分成功/失败/耗时。M4 降权执行（可能权限受限）。
+    /// 解析 apt update 输出，按源拆分成功/失败/耗时。走全局写锁（Busy 拒绝并发）。
     fn refresh_lists(
         &self,
         on_output: &mut dyn FnMut(&str),
-    ) -> Result<Vec<SourceRefresh>, String> {
+    ) -> Result<Vec<SourceRefresh>, WriteError> {
         let start = std::time::Instant::now();
+        // —— M6 两阶段锁：探测外部 + 取全局锁 ——
+        let _guard = self.acquire_write_lock()?;
+
         let mut collected: Vec<String> = Vec::new();
         // apt update 经提权执行（写 /var/lib/apt/lists 需 root）。
         // 实时输出既逐行回调给 UI，也收集起来用于逐源解析。
@@ -180,6 +213,14 @@ impl Backend for AptBackend {
             collected.push(line.to_string());
             on_output(line);
         });
+        // 审计：refresh 也是写操作，成败均落一条（update 无 txn_id，用即时 id）
+        self.audit(
+            &crate::commands::new_txn_id(),
+            "gui",
+            "update",
+            if result.is_ok() { "done" } else { "failed" },
+            result.as_ref().err().map(|e| e.to_string()),
+        );
         let elapsed_ms = start.elapsed().as_millis() as u64;
         // update 即使某源失败（Err:），apt 退出码也可能非 0；此时 execute_privileged 返回 Err。
         // 但我们仍想展示逐源结果，故统一按"收集到的输出"解析，并把整体 ok 定为执行是否成功。
@@ -189,32 +230,100 @@ impl Backend for AptBackend {
         Ok(sources)
     }
 
+    /// 读取历史（IF-06，FR-08）：合并 history.log 与本工具审计，按时间倒序。
+    ///
+    /// 只读、零提权（history.log 0644 普通用户可读；审计在应用数据目录）。
+    fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, String> {
+        // 1) 系统 apt 历史日志（Debian 发行版具体来源；若文件缺失则为空）
+        let system = match std::fs::read_to_string("/var/log/apt/history.log") {
+            Ok(contents) => parse_history_log(&contents),
+            Err(_) => Vec::new(),
+        };
+        // 2) 本工具自建审计
+        let audit = self.audit.read_all();
+        Ok(merge_history_entries(system, audit, limit))
+    }
+
+
     fn detect_broken(&self) -> Result<BrokenReport, String> {
         AptBackend::detect_broken(self)
     }
 }
 
 impl AptBackend {
-    /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`，经提权执行。
-    fn run_clean(&self, on_output: &mut dyn FnMut(&str)) -> Result<Transaction, String> {
-        let txn = Transaction {
-            txn_id: crate::commands::new_txn_id(),
-            op: TxnOp::Clean,
-            packages: Vec::new(),
-            changes: Vec::new(),
-            download_bytes: 0,
-            net_disk_delta: 0,
-            equivalent_cmd: Some("apt-get clean".to_string()),
-            has_essential_removal: false,
-            state: TxnState::Pending,
-        };
-        // clean 不需要变更集；直接经提权执行，实时输出透传。
+    /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`，经提权执行，走全局写锁。
+    fn run_clean(
+        &self,
+        txn_in: &Transaction,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<Transaction, WriteError> {
+        let mut txn = txn_in.clone();
+        if txn.txn_id.is_empty() {
+            txn.txn_id = crate::commands::new_txn_id();
+        }
+        let _guard = self.acquire_write_lock()?;
         priv_proxy::execute_privileged(&txn.op.to_string(), &txn.packages, |line| {
             on_output(line)
-        })?;
-        let mut result = txn;
-        result.state = TxnState::Done;
-        Ok(result)
+        })
+        .map_err(|e| WriteError::Failed { message: e })?;
+        self.audit(&txn.txn_id, "gui", "clean", "done", None);
+        txn.state = TxnState::Done;
+        Ok(txn)
+    }
+
+    // -----------------------------------------------------------------------
+    // M6 两阶段锁（FLOW-01 / FLOW-02）
+    // -----------------------------------------------------------------------
+
+    /// 两阶段锁的**第一段（不持全局锁）**：探测外部是否有 apt/dpkg 进程在改系统。
+    ///
+    /// 命中则返回 `WriteError::LockHeld`（前端弹等待-取消对话框）；空闲才继续。
+    fn probe_external(&self) -> Result<(), WriteError> {
+        match self.lock.probe_external() {
+            Some(holder) => Err(WriteError::LockHeld { holder }),
+            None => Ok(()),
+        }
+    }
+
+    /// 两阶段锁的**第二段**：取应用全局事务锁。
+    ///
+    /// 本工具另一写操作持锁 → 立即 `Busy`（不排队不并行，IF-04）。
+    /// 返回的 guard 在作用域结束自动释放。
+    fn acquire_write_lock(&self) -> Result<crate::lock::GlobalLock<'_>, WriteError> {
+        self.lock.try_acquire()
+    }
+
+    /// 完整写流程：探测外部锁 → 取全局锁 → 提权执行 → 落审计 → 释放。
+    ///
+    /// 持锁期间其他写请求立即得 Busy。审计**无论成败**都落一条（脱敏）。
+    /// 仅"探测到外部锁(LockHeld) / 本工具忙(Busy) / 预览漂移"这三类**未真正执行**的
+    /// 情况不落审计。
+    fn run_write_locked(
+        &self,
+        op: &str,
+        packages: &[String],
+        txn: &Transaction,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<Transaction, WriteError> {
+        // ① 外部持锁探测（不持锁）
+        self.probe_external()?;
+        // ② 取全局锁（不排队，忙即 Busy）
+        let _guard = self.acquire_write_lock()?;
+        // ③ 提权执行（实时输出透传）
+        let result = priv_proxy::execute_privileged(op, packages, on_output);
+        // ④ 落审计（成败均落）
+        self.audit(
+            &txn.txn_id,
+            "gui",
+            op,
+            if result.is_ok() { "done" } else { "failed" },
+            result.as_ref().err().map(|e| e.to_string()),
+        );
+        // ⑤ 返回（guard 在此释放）
+        result.map_err(|e| WriteError::Failed { message: e })?;
+        let mut done = txn.clone();
+        done.state = TxnState::Done;
+        Ok(done)
     }
 
     /// NFR-06：检测 broken 包（IF-07 detect_broken / FLOW-03）。
@@ -298,6 +407,83 @@ mod tests {
         assert_eq!(TxnOp::AutoRemove.to_string(), "autoremove");
         assert_eq!(TxnOp::Clean.to_string(), "clean");
     }
+
+    #[test]
+    fn merge_history_orders_descending_and_truncates() {
+        let sys = vec![HistoryEntry {
+            ts: "2026-10-28  14:58:38".into(),
+            actor: "what".into(),
+            op: "install".into(),
+            pkg: "wechat".into(),
+            version: "4.1.13.26".into(),
+            source: "history.log".into(),
+        }];
+        let audit = vec![AuditRecord {
+            txn_id: "txn-1".into(),
+            ts: "2026-10-30T10:00:00".into(),
+            actor: "gui".into(),
+            op: "update".into(),
+            result: "done".into(),
+            error_code: None,
+        }];
+        let merged = merge_history_entries(sys, audit.clone(), 10);
+        assert_eq!(merged.len(), 2);
+        // 审计(2026-10-30)应排在 history.log(2026-10-28)之前（时间倒序）
+        assert_eq!(merged[0].source, "audit");
+        assert_eq!(merged[0].pkg, "txn-1");
+        assert_eq!(merged[1].source, "history.log");
+        // limit 截断
+        let one = merge_history_entries(vec![], audit.clone(), 1);
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn merge_history_failed_audit_shows_error_code_in_version() {
+        let audit = vec![AuditRecord {
+            txn_id: "txn-9".into(),
+            ts: "2026-10-29T09:00:00".into(),
+            actor: "gui".into(),
+            op: "install".into(),
+            result: "failed".into(),
+            error_code: Some("S3cretPass".into()), // 应脱敏
+        }];
+        let merged = merge_history_entries(vec![], audit, 10);
+        assert_eq!(merged.len(), 1);
+        // 脱敏由 audit::redact 在落盘时做；此处 error_code 为已脱敏后内容。
+        // 仅断言字段透传：
+        assert_eq!(merged[0].version, "S3cretPass");
+        assert_eq!(merged[0].op, "install");
+    }
+}
+
+/// 合并系统历史 + 自建审计，按时间倒序并截断（纯函数，便于单测）。
+///
+/// 审计记录转成 HistoryEntry：成功操作以 txn_id 当 pkg、版本列留空；
+/// 失败操作在 version 列展示 error_code（`source="audit"` 区分来源）。
+fn merge_history_entries(
+    system: Vec<HistoryEntry>,
+    audit: Vec<AuditRecord>,
+    limit: usize,
+) -> Vec<HistoryEntry> {
+    let mut entries = system;
+    for rec in audit {
+        entries.push(HistoryEntry {
+            ts: rec.ts,
+            actor: rec.actor,
+            op: rec.op,
+            pkg: rec.txn_id,
+            version: if rec.result == "failed" {
+                rec.error_code.unwrap_or_else(|| "失败".into())
+            } else {
+                "".to_string()
+            },
+            source: "audit".into(),
+        });
+    }
+    // 按 ts 倒序（ISO 与 history.log 时间戳均为可比较的前缀型格式）
+    entries.sort_by(|a, b| b.ts.cmp(&a.ts));
+    entries.truncate(limit);
+    entries
 }
 
 /// Rust 架构名 → Debian 架构名映射

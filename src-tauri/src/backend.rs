@@ -11,8 +11,8 @@
 //! 真实装/卸可能因权限失败，但流程、错误码完整）。提权在 M5 引入。
 
 use crate::model::{
-    BrokenReport, PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh, Transaction,
-    TxnOp,
+    BrokenReport, HistoryEntry, PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh,
+    Transaction, TxnOp, WriteError,
 };
 
 /// 包名是否合法（防注入白名单）
@@ -90,25 +90,34 @@ pub trait Backend: Send + Sync {
     /// 入参为 resolve 生成的 [`Transaction`]（含 txn_id 与变更集）。
     /// **实时反馈**：执行期间的 stdout 逐行经 `on_output` 回调（FR-07），
     /// 供命令层转成 `txn://output` 事件推给 UI。成功返回 state=done 的事务，
-    /// 失败返回携带原因的错误。M5 起经提权（pkexec + helper）root 执行。
+    /// 失败返回结构化 [`WriteError`]（M6：可区分 Busy/LockHeld/真实失败）。
+    /// M5 起经提权（pkexec + helper）root 执行。
     fn apply_transaction(
         &self,
         txn: &Transaction,
         on_output: &mut dyn FnMut(&str),
-    ) -> Result<Transaction, String>;
+    ) -> Result<Transaction, WriteError>;
 
     /// 刷新包索引（对应 IF-05 refresh_lists，FR-10）。
     ///
     /// 逐源返回刷新结果，前端可据此展示哪些源成功/失败。不改已装包，仅刷新候选索引。
     /// 经提权执行（写 lists 需要 root），实时输出逐行经 `on_output` 回调。
+    /// M6 起返回结构化 [`WriteError`]（Busy/LockHeld 走等待-取消 UI）。
     fn refresh_lists(
         &self,
         on_output: &mut dyn FnMut(&str),
-    ) -> Result<Vec<SourceRefresh>, String>;
+    ) -> Result<Vec<SourceRefresh>, WriteError>;
 
     /// 检测 broken 包（对应 IF-07 detect_broken，NFR-06 / FLOW-03）。
     ///
     /// 返回是否检出 broken 及修复入口提示。启动及应用写操作前调用，
-    /// 检出 broken 时应拒绝发起新写事务。
+    /// 检出 broken 时应拒绝发起新写事务。只读，不走写锁。
     fn detect_broken(&self) -> Result<BrokenReport, String>;
+
+    /// 读取包管理历史（对应 IF-06 get_history，FR-08）。
+    ///
+    /// 只读、零提权：合并系统 apt 历史日志（如 history.log，发行版具体来源由
+    /// 实现方决定）与本工具自建审计，按时间倒序返回。`limit` 限制返回条数。
+    /// 类型 [`HistoryEntry`] 发行版中立（NFR-10 / OI-06）。
+    fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, String>;
 }

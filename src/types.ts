@@ -136,3 +136,56 @@ export const txnOpDanger: ReadonlySet<TxnOp> = new Set([
   "purge",
   "autoremove",
 ]);
+
+// ---------------------------------------------------------------------------
+// M6：结构化写错误（对齐 model::WriteError，serde tag="kind"）+ 历史
+// ---------------------------------------------------------------------------
+
+/// 写操作错误 kind（对齐 model::WriteError 的 serde tag）
+export type WriteErrorKind =
+  | "busy" // 本工具另一写操作持锁
+  | "lockheld" // 外部进程（unattended-upgrades 等）持 dpkg 锁
+  | "previewdrifted" // 预览后系统状态变化
+  | "failed"; // 真实执行失败
+
+/// 写操作结构化错误（后端返回 `Err` 时 Tauri 序列化为该形状）
+export interface WriteError {
+  kind: WriteErrorKind;
+  holder?: string;
+  message?: string;
+}
+
+/// 历史条目（对齐 model::HistoryEntry，IF-06）
+export interface HistoryEntry {
+  /** 时间戳（ISO 或 history.log 的 `YYYY-MM-DD  HH:MM:SS`） */
+  ts: string;
+  /** 发起者 */
+  actor: string;
+  /** install / remove / purge / upgrade / downgrade / update / clean … */
+  op: string;
+  /** 目标包名（审计记录为 txn_id） */
+  pkg: string;
+  /** 版本变化摘要（如 `4.1.0.1346 → 4.1.0.1417`；失败审计展示错误码） */
+  version: string;
+  /** 来源：history.log | audit */
+  source: string;
+}
+
+/// 历史动作中文标签
+export const historyOpLabel: Record<string, string> = {
+  install: "安装",
+  upgrade: "升级",
+  downgrade: "降级",
+  remove: "卸载",
+  purge: "清除",
+  autoremove: "清理孤立依赖",
+  update: "刷新索引",
+  clean: "清理缓存",
+  unknown: "未知",
+};
+
+/// 历史来源中文标签
+export const historySourceLabel: Record<string, string> = {
+  "history.log": "系统日志",
+  audit: "本工具",
+};

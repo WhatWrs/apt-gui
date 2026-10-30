@@ -8,7 +8,8 @@ use tauri::{AppHandle, Emitter, State};
 use crate::apt_backend::AptBackend;
 use crate::backend::{is_valid_pkg_name, Backend, ViewFilter};
 use crate::model::{
-    BrokenReport, PackageDetail, Page, PackageEntry, SourceRefresh, Transaction, TxnOp,
+    BrokenReport, HistoryEntry, PackageDetail, Page, PackageEntry, SourceRefresh, Transaction,
+    TxnOp, WriteError,
 };
 
 /// 实时输出事件名（FR-07 / FLOW-01，Rust emit `txn://output` → UI 逐行滚动显示）
@@ -55,12 +56,48 @@ pub fn get_package_detail(
 ///
 /// 无需额外依赖：用纳秒时间戳 + 进程号组合，单进程内唯一且可读。
 pub(crate) fn new_txn_id() -> String {
+    format!("txn-{}-{}", std::process::id(), now_unix_nanos())
+}
+
+/// 当前时间的 ISO 8601 字符串（用于审计记录时间戳）。
+///
+/// 避免额外依赖 chrono：用系统时钟的 unix 秒 + 微秒，输出固定前缀格式
+/// `YYYY-MM-DDTHH:MM:SS`（UTC 近似，仅用于排序与展示，无需时区精确）。
+/// 前端历史页按此排序，故必须可与 history.log 时间戳做字符串比较——
+/// ISO 前缀 `YYYY-MM-DD...` 与 history.log 的 `YYYY-MM-DD  HH:MM:SS` 首 10 位同构。
+pub(crate) fn now_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86400, secs % 86400);
+    let (y, m, d) = civil_from_days(days);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
+}
+
+/// 公历日（自 1970-01-01 起天数）→ (年, 月, 日)。Howard Hinnant 算法。
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64, m as u64, d as u64)
+}
+
+fn now_unix_nanos() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("txn-{}-{}", std::process::id(), nanos)
+        .unwrap_or(0)
 }
 
 /// 前端传入的操作字符串 → TxnOp 枚举
@@ -117,7 +154,7 @@ pub async fn resolve_changes(
 pub async fn refresh_lists(
     state: State<'_, AptBackend>,
     app: AppHandle,
-) -> Result<Vec<SourceRefresh>, String> {
+) -> Result<Vec<SourceRefresh>, WriteError> {
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         backend.refresh_lists(&mut |line: &str| {
@@ -125,21 +162,24 @@ pub async fn refresh_lists(
         })
     })
     .await
-    .map_err(|e| format!("刷新任务失败: {e}"))?
+    .map_err(|e| WriteError::Failed { message: format!("刷新任务失败: {e}") })?
 }
 
 /// IF-04：执行已确认的事务（M5 起经提权 + 实时反馈）。
 ///
 /// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）。
 /// 实时输出逐行 emit `txn://output`（FR-07）。
+/// 失败返回结构化 [`WriteError`]：前端按 `kind` 分支（busy/lockheld/previewdrifted/failed）。
 #[tauri::command]
 pub async fn apply_transaction(
     state: State<'_, AptBackend>,
     app: AppHandle,
     txn: Transaction,
-) -> Result<Transaction, String> {
+) -> Result<Transaction, WriteError> {
     if !is_valid_pkg_name(&txn.txn_id) && !txn.txn_id.starts_with("txn-") {
-        return Err("非法的事务 id".into());
+        return Err(WriteError::Failed {
+            message: "非法的事务 id".into(),
+        });
     }
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -148,7 +188,16 @@ pub async fn apply_transaction(
         })
     })
     .await
-    .map_err(|e| format!("执行任务失败: {e}"))?
+    .map_err(|e| WriteError::Failed { message: format!("执行任务失败: {e}") })?
+}
+
+/// IF-06：读取包管理历史（FR-08）。
+///
+/// 只读、零提权。合并系统 apt 历史日志与本工具自建审计，按时间倒序返回 `limit` 条。
+#[tauri::command]
+pub fn get_history(state: State<'_, AptBackend>, limit: usize) -> Result<Vec<HistoryEntry>, String> {
+    let limit = limit.clamp(1, 500);
+    state.get_history(limit)
 }
 
 /// IF-07：检测 broken 包（NFR-06 / FLOW-03）。
@@ -217,5 +266,25 @@ mod tests {
         // 未知值兜底为 All
         assert_eq!(parse_view_filter("whatever"), ViewFilter::All);
         assert_eq!(parse_view_filter(""), ViewFilter::All);
+    }
+
+    #[test]
+    fn civil_from_days_known_epochs() {
+        // 1970-01-01 = 0
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // 2000-01-01 = 10957
+        assert_eq!(civil_from_days(10957), (2000, 1, 1));
+        // 2026-10-29（UTC 历日，算法为 UTC 基准）
+        assert_eq!(civil_from_days(20755), (2026, 10, 29));
+    }
+
+    #[test]
+    fn now_iso_has_expected_shape() {
+        let iso = now_iso();
+        // `YYYY-MM-DDTHH:MM:SS`，共 19 字符
+        assert_eq!(iso.len(), 19);
+        assert_eq!(&iso[4..5], "-");
+        assert_eq!(&iso[7..8], "-");
+        assert_eq!(&iso[10..11], "T");
     }
 }

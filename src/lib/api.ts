@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   BrokenReport,
+  HistoryEntry,
   PackageDetail,
   PackageEntry,
   Page,
@@ -9,6 +10,7 @@ import type {
   Transaction,
   TxnOp,
   ViewFilter,
+  WriteError,
 } from "@/types";
 
 /// IF-01：搜索包（分页）
@@ -52,4 +54,30 @@ export function refreshLists(): Promise<SourceRefresh[]> {
 /// IF-07：检测 broken 包（NFR-06 / FLOW-03）
 export function detectBroken(): Promise<BrokenReport> {
   return invoke<BrokenReport>("detect_broken");
+}
+
+/// IF-06：读取包管理历史（FR-08，只读零提权）
+export function getHistory(limit = 50): Promise<HistoryEntry[]> {
+  return invoke<HistoryEntry[]>("get_history", { limit });
+}
+
+/// 把 Tauri 写操作被拒绝时抛出的值解析为结构化 WriteError。
+///
+/// 后端 `apply_transaction`/`refresh_lists` 返回 `Result<_, WriteError>`，
+/// 被拒绝时 Tauri 抛出的 `err` 序列化为 `{kind:"busy"}` 等。解析失败（如
+/// 历史遗留的纯字符串错误）则归一为 `{kind:"failed", message}`，UI 统一处理。
+export function parseWriteError(err: unknown): WriteError {
+  if (err && typeof err === "object" && "kind" in err) {
+    const obj = err as Record<string, unknown>;
+    const kind = obj.kind as WriteError["kind"];
+    if (["busy", "lockheld", "previewdrifted", "failed"].includes(kind)) {
+      return {
+        kind,
+        holder: typeof obj.holder === "string" ? obj.holder : undefined,
+        message: typeof obj.message === "string" ? obj.message : undefined,
+      };
+    }
+  }
+  // 归一：字符串错误（旧契约）或未知形状
+  return { kind: "failed", message: String(err) };
 }
