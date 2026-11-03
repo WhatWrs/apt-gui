@@ -47,6 +47,7 @@ pub fn run() {
             commands::get_package_detail,
             commands::resolve_changes,
             commands::apply_transaction,
+            commands::cancel_run,
             commands::refresh_lists,
             commands::detect_broken,
             commands::get_history,

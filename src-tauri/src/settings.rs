@@ -83,22 +83,26 @@ impl SettingsStore {
 mod tests {
     use super::*;
 
-    fn temp_dir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("aptgpm-settings-test-{}", std::process::id()));
+    /// 每个用例独立目录：cargo test 默认并行，共用目录会互相删文件（曾导致偶发失败）。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "aptgpm-settings-test-{}-{tag}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&p);
         p
     }
 
     #[test]
     fn load_returns_default_when_missing() {
-        let store = SettingsStore::new(temp_dir());
+        let store = SettingsStore::new(temp_dir("missing"));
         let s = store.load();
         assert_eq!(s.default_view, "upgradable");
     }
 
     #[test]
     fn save_then_load_roundtrips() {
-        let dir = temp_dir();
+        let dir = temp_dir("roundtrip");
         let store = SettingsStore::new(dir.clone());
         let mut s = AppSettings::default();
         s.default_view = "installed".into();
@@ -110,7 +114,7 @@ mod tests {
 
     #[test]
     fn load_falls_back_on_corrupt_file() {
-        let dir = temp_dir();
+        let dir = temp_dir("corrupt");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
         let store = SettingsStore::new(dir.clone());

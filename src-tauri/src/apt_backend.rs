@@ -25,7 +25,7 @@ use crate::model::{
     AuditRecord, BrokenReport, HistoryEntry, PackageDetail, PackageEntry, Page, PackageStatus,
     SourceRefresh, Transaction, TxnOp, TxnState, WriteError,
 };
-use crate::priv_proxy;
+use crate::priv_proxy::{self, RunRegistry};
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 
 /// apt 后端，持有一个只读索引
@@ -36,6 +36,8 @@ pub struct AptBackend {
     lock: LockGuard,
     /// 自建运行审计（M6-3），持久化到应用数据目录
     audit: AuditStore,
+    /// 当前执行注册表（US-UIR-05b）：取消请求按 run_id 精确投递
+    runs: RunRegistry,
 }
 
 impl AptBackend {
@@ -53,6 +55,7 @@ impl AptBackend {
             index: Arc::new(index),
             lock: LockGuard::default(),
             audit: AuditStore::new(data_dir),
+            runs: RunRegistry::default(),
         })
     }
 
@@ -68,6 +71,7 @@ impl AptBackend {
             index: Arc::new(PackageIndex::from_raw(status, lists)),
             lock: LockGuard::default(),
             audit: AuditStore::new(dir),
+            runs: RunRegistry::default(),
         }
     }
 
@@ -161,12 +165,13 @@ impl Backend for AptBackend {
     fn apply_transaction(
         &self,
         txn: &Transaction,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Transaction, WriteError> {
         // 直接用事务记录的操作类型与原始包名执行（不再从变更集反推），
         // 对齐 DEC-05"apply 用用户确认的操作"。clean 豁免预览，直接执行。
         if txn.op.is_preview_exempt() {
-            return self.run_clean(txn, on_output);
+            return self.run_clean(txn, run_id, on_output);
         }
         if txn.changes.is_empty() {
             return Err(WriteError::Failed {
@@ -192,7 +197,13 @@ impl Backend for AptBackend {
         }
 
         // —— M6 两阶段锁：探测外部持锁（不持锁）→ 取全局锁 → 提权执行 → 落审计 → 释放 ——
-        self.run_write_locked(&txn.op.to_string(), &txn.packages, txn, on_output)
+        self.run_write_locked(
+            &txn.op.to_string(),
+            &txn.packages,
+            txn,
+            run_id,
+            on_output,
+        )
     }
 
     /// 刷新包索引（IF-05，AC-FR10-01）：`apt update`，逐源返回结果。
@@ -200,6 +211,7 @@ impl Backend for AptBackend {
     /// 解析 apt update 输出，按源拆分成功/失败/耗时。走全局写锁（Busy 拒绝并发）。
     fn refresh_lists(
         &self,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Vec<SourceRefresh>, WriteError> {
         let start = std::time::Instant::now();
@@ -209,22 +221,36 @@ impl Backend for AptBackend {
         let mut collected: Vec<String> = Vec::new();
         // apt update 经提权执行（写 /var/lib/apt/lists 需 root）。
         // 实时输出既逐行回调给 UI，也收集起来用于逐源解析。
-        let result = priv_proxy::execute_privileged("update", &[], |line| {
+        let outcome = priv_proxy::execute_privileged(&self.runs, run_id, "update", &[], |line| {
             collected.push(line.to_string());
             on_output(line);
         });
+        let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
         // 审计：refresh 也是写操作，成败均落一条（update 无 txn_id，用即时 id）
         self.audit(
             &crate::commands::new_txn_id(),
             "gui",
             "update",
-            if result.is_ok() { "done" } else { "failed" },
-            result.as_ref().err().map(|e| e.to_string()),
+            if cancelled {
+                "cancelled"
+            } else if outcome.is_ok() {
+                "done"
+            } else {
+                "failed"
+            },
+            outcome.as_ref().err().cloned(),
         );
+        if cancelled {
+            // 中断后仍把已收集的行返回给调用方解析？不——中断意味着结果是残缺的，
+            // 展示"部分源成功"会误导用户以为刷新完成，交给前端走中断流程。
+            return Err(WriteError::Cancelled {
+                message: "已按请求中断刷新。包索引可能未完整更新。".into(),
+            });
+        }
         let elapsed_ms = start.elapsed().as_millis() as u64;
         // update 即使某源失败（Err:），apt 退出码也可能非 0；此时 execute_privileged 返回 Err。
         // 但我们仍想展示逐源结果，故统一按"收集到的输出"解析，并把整体 ok 定为执行是否成功。
-        let overall_ok = result.is_ok();
+        let overall_ok = outcome.is_ok();
         let output = collected.join("\n");
         let sources = parse_update_output(&output, elapsed_ms, overall_ok);
         Ok(sources)
@@ -251,10 +277,20 @@ impl Backend for AptBackend {
 }
 
 impl AptBackend {
+    /// 请求中断当前执行（US-UIR-05b）。
+    ///
+    /// 只向 **run_id 匹配**的 helper 控制通道写入 `CANCEL`——
+    /// 晚到的取消不会误伤下一次执行。`Ok(false)` 表示通道已关闭
+    /// （helper 已退出，取消自然失效，不算错误）。
+    pub fn cancel_run(&self, run_id: &str) -> Result<bool, String> {
+        self.runs.cancel(run_id)
+    }
+
     /// 清理 apt 缓存（FR-11 clean，豁免预览）：`apt-get clean`，经提权执行，走全局写锁。
     fn run_clean(
         &self,
         txn_in: &Transaction,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Transaction, WriteError> {
         let mut txn = txn_in.clone();
@@ -262,11 +298,30 @@ impl AptBackend {
             txn.txn_id = crate::commands::new_txn_id();
         }
         let _guard = self.acquire_write_lock()?;
-        priv_proxy::execute_privileged(&txn.op.to_string(), &txn.packages, |line| {
-            on_output(line)
-        })
-        .map_err(|e| WriteError::Failed { message: e })?;
-        self.audit(&txn.txn_id, "gui", "clean", "done", None);
+        let outcome = priv_proxy::execute_privileged(
+            &self.runs,
+            run_id,
+            &txn.op.to_string(),
+            &txn.packages,
+            |line| on_output(line),
+        );
+        if matches!(&outcome, Ok(o) if o.cancelled) {
+            self.audit(&txn.txn_id, "gui", "clean", "cancelled", None);
+            return Err(WriteError::Cancelled {
+                message: "已按请求中断清理。缓存可能只清理了一部分。".into(),
+            });
+        }
+        let err = outcome.as_ref().err().cloned();
+        self.audit(
+            &txn.txn_id,
+            "gui",
+            "clean",
+            if err.is_none() { "done" } else { "failed" },
+            err.clone(),
+        );
+        if let Some(e) = err {
+            return Err(WriteError::Failed { message: e });
+        }
         txn.state = TxnState::Done;
         Ok(txn)
     }
@@ -303,24 +358,37 @@ impl AptBackend {
         op: &str,
         packages: &[String],
         txn: &Transaction,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Transaction, WriteError> {
         // ① 外部持锁探测（不持锁）
         self.probe_external()?;
         // ② 取全局锁（不排队，忙即 Busy）
         let _guard = self.acquire_write_lock()?;
-        // ③ 提权执行（实时输出透传）
-        let result = priv_proxy::execute_privileged(op, packages, on_output);
-        // ④ 落审计（成败均落）
+        // ③ 提权执行（实时输出透传；run_id 绑定本次执行的取消通道）
+        let outcome = priv_proxy::execute_privileged(&self.runs, run_id, op, packages, on_output);
+        let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
+        // ④ 落审计（成败、中断均落）
         self.audit(
             &txn.txn_id,
             "gui",
             op,
-            if result.is_ok() { "done" } else { "failed" },
-            result.as_ref().err().map(|e| e.to_string()),
+            if cancelled {
+                "cancelled"
+            } else if outcome.is_ok() {
+                "done"
+            } else {
+                "failed"
+            },
+            outcome.as_ref().err().cloned(),
         );
         // ⑤ 返回（guard 在此释放）
-        result.map_err(|e| WriteError::Failed { message: e })?;
+        if cancelled {
+            return Err(WriteError::Cancelled {
+                message: "已按请求中断执行。系统可能处于中间状态，请检查受损包。".into(),
+            });
+        }
+        outcome.map_err(|e| WriteError::Failed { message: e })?;
         let mut done = txn.clone();
         done.state = TxnState::Done;
         Ok(done)
@@ -472,10 +540,11 @@ fn merge_history_entries(
             actor: rec.actor,
             op: rec.op,
             pkg: rec.txn_id,
-            version: if rec.result == "failed" {
-                rec.error_code.unwrap_or_else(|| "失败".into())
-            } else {
-                "".to_string()
+            version: match rec.result.as_str() {
+                "failed" => rec.error_code.unwrap_or_else(|| "失败".into()),
+                // US-UIR-05b：中断不是成功，历史里要能一眼看出来
+                "cancelled" => rec.error_code.unwrap_or_else(|| "已中断".into()),
+                _ => String::new(),
             },
             source: "audit".into(),
         });

@@ -5,7 +5,7 @@
 //! # 安全模型（TR-04，不可协商）
 //! - **只接受结构化参数**：`--op <op>` + 重复 `--pkg <name>`。
 //!   拒绝任何原始命令字符串——前端无法注入 shell 片段。
-//! - **op 白名单**：仅 install/remove/purge/upgrade/dist-upgrade/autoremove/clean。
+//! - **op 白名单**：仅 install/remove/purge/upgrade/dist-upgrade/autoremove/clean/update。
 //! - **包名白名单**：复用 [`crate::backend::is_valid_pkg_name`]（`[a-zA-Z0-9+.-]`）。
 //! - **数组传参**：内部用 `Command::arg()` 拼装，禁止 shell 拼接。
 //! - **最小权限**：helper 仅做"拼装并执行一条 apt 命令 + 透传输出"，
@@ -13,10 +13,33 @@
 //!
 //! # 输出约定
 //! stdout/stderr 原样逐行透传；退出码 = apt 的退出码（成功 0，失败非 0）。
+//! **被用户请求中断时退出码为 130**（128 + SIGINT），父进程据此区分「中断」与「失败」。
+//!
+//! # 取消通道（US-UIR-05b / OI-UIR-01）
+//! 父进程（普通用户）无法向 root helper 发信号（EPERM）。因此取消走 helper 的
+//! **stdin 管道**：父进程写入整行 `CANCEL`，helper 的监听线程置位，主循环向
+//! apt 子进程组发送 `SIGTERM`。
+//!
+//! 三条不可协商的规则：
+//! - 只发 `SIGTERM`，绝不 `SIGKILL`；
+//! - **EOF 不等于取消**——GUI 崩溃/退出时管道关闭，正在写 dpkg 的安装必须继续；
+//! - apt 的 stdin 必须保持 `null`，否则 apt 可能把 `CANCEL` 当交互输入吃掉。
 
+use std::io::BufRead;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::backend::is_valid_pkg_name;
+
+/// 取消后等待 apt/dpkg 自行退出的宽限期。超过后只提示，不强杀。
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// 轮询子进程状态的间隔。
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 被用户取消时的约定退出码（128 + SIGINT），供父进程识别。
+const EXIT_CANCELLED: i32 = 130;
 
 /// 允许经 helper 执行的操作白名单。
 /// 与 [`TxnOp::to_string`] 的合法值一致（外加 `update` 供刷新源，见 FR-10），
@@ -133,27 +156,158 @@ fn parse_args<I: Iterator<Item = String>>(
     Ok((op, packages))
 }
 
-/// 构造 apt-get 命令（数组传参，禁 shell；强制 LC_ALL=C 稳定解析）。
+/// 构造 apt-get 的参数数组（纯函数，便于单测）。
 ///
 /// `update` 不需要 `-y` 也不需要包名；其余写操作带 `-y`。
+fn apt_args(op: CommandOp, packages: &[String]) -> Vec<String> {
+    let mut args = vec![op.apt_subcommand().to_string()];
+    if op == CommandOp::Update {
+        // 只刷 /etc/apt/sources.list.d（与主程序 refresh_lists 语义一致）
+        args.extend(
+            [
+                "-o",
+                "Dir::Etc::sourcelist=/dev/null",
+                "-o",
+                "Dir::Etc::sourceparts=/etc/apt/sources.list.d",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        return args;
+    }
+    args.push("-y".to_string());
+    if op.accepts_packages() {
+        args.extend(packages.iter().cloned());
+    }
+    args
+}
+
+/// 构造 apt-get 命令（数组传参，禁 shell；强制 LC_ALL=C 稳定解析）。
+///
+/// stdin 必须置 null：helper 的 stdin 是取消控制管道，apt 绝不能继承，
+/// 否则 apt/debconf 可能把 `CANCEL` 当成交互输入消费掉。
+/// 因此分支只放在纯参数函数 [`apt_args`] 里，这里是**单一路径**，
+/// 任何 op（含 update）都不可能在设 stdin 前提前返回。
 fn apt_cmd(op: CommandOp, packages: &[String]) -> Command {
     let mut cmd = Command::new("apt-get");
     cmd.env("LC_ALL", "C");
-    cmd.arg(op.apt_subcommand());
-    if op == CommandOp::Update {
-        // 只刷 /etc/apt/sources.list.d（与主程序 refresh_lists 语义一致）
-        cmd.arg("-o")
-            .arg("Dir::Etc::sourcelist=/dev/null")
-            .arg("-o")
-            .arg("Dir::Etc::sourceparts=/etc/apt/sources.list.d");
-        return cmd;
-    }
-    cmd.arg("-y");
-    if op.accepts_packages() {
-        cmd.args(packages);
-    }
+    cmd.args(apt_args(op, packages));
     cmd.stdin(Stdio::null());
     cmd
+}
+
+/// 读取控制流，只认整行 `CANCEL`；EOF / 读取错误都不视为取消。
+///
+/// 独立成泛型函数是为了能用 `Cursor` 做单测，不必真的占用进程 stdin。
+fn watch_cancel<R: BufRead>(reader: &mut R, flag: &AtomicBool) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return, // GUI 退出/管道关闭：继续执行
+            Ok(_) => {
+                if line.trim() == "CANCEL" {
+                    flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+                // 未知指令一律忽略，helper 不提供任何其他控制能力
+            }
+        }
+    }
+}
+
+/// 启动 stdin 监听线程，返回取消标志。
+fn spawn_cancel_watcher() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        watch_cancel(&mut lock, &f);
+    });
+    flag
+}
+
+/// 等待子进程退出；收到取消标志后向整个进程组发送 SIGTERM。
+///
+/// `pgid` 必须来自本进程刚 spawn 的子进程（调用方保证 > 1），
+/// 避免 `kill(-0)` 打到 helper 自身所在的进程组。
+fn wait_with_cancel(
+    child: &mut std::process::Child,
+    pgid: i32,
+    cancel: &AtomicBool,
+) -> (i32, bool) {
+    let mut term_sent = false;
+    let mut grace_reported = false;
+    let mut term_at: Option<Instant> = None;
+
+    loop {
+        if !term_sent && cancel.load(Ordering::SeqCst) {
+            if pgid > 1 {
+                // SAFETY: pgid 是本进程刚 spawn 的子进程组 id，已校验 > 1。
+                let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    // ESRCH = 进程组已自行退出（多半是取消来得稍晚）；
+                    // 这不是故障，不要把吓人的错误行推给用户。
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        eprintln!("PrivHelper: 发送 SIGTERM 失败: {err}");
+                    }
+                }
+            }
+            term_sent = true;
+            term_at = Some(Instant::now());
+            // 走 stdout：父进程会把它当作实时输出展示给用户
+            println!("[apt-gui] 已请求中断，正在通知 apt 退出…");
+        }
+
+        if term_sent && !grace_reported && term_at.map_or(false, |t| t.elapsed() > CANCEL_GRACE) {
+            println!("[apt-gui] apt/dpkg 仍在收尾。为避免损坏系统，不会强制杀死进程。");
+            grace_reported = true;
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if term_sent {
+                    (EXIT_CANCELLED, true)
+                } else {
+                    (status.code().unwrap_or(1), false)
+                };
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(e) => {
+                eprintln!("PrivHelper: 等待 apt 退出失败: {e}");
+                return (1, term_sent);
+            }
+        }
+    }
+}
+
+/// 执行 apt；返回 (退出码, 是否由取消请求中断)。
+fn run_apt_interruptible(op: CommandOp, packages: &[String]) -> (i32, bool) {
+    let cancel = spawn_cancel_watcher();
+
+    let mut cmd = apt_cmd(op, packages);
+    // 让 apt 自成一个进程组，SIGTERM 才能同时覆盖 dpkg 等子孙进程。
+    // 只杀 apt 会让 dpkg 变成孤儿继续写，比不取消更危险。
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("PrivHelper 执行 apt-get 失败: {e}");
+            return (3, false);
+        }
+    };
+
+    let pgid = child.id() as i32;
+    if pgid <= 1 {
+        eprintln!("PrivHelper: 异常的子进程 pgid={pgid}，拒绝发送信号");
+        let _ = child.wait();
+        return (1, false);
+    }
+
+    wait_with_cancel(&mut child, pgid, &cancel)
 }
 
 /// helper 主入口：由 bin/apt-gui-helper.rs 以 root 调用。
@@ -171,16 +325,10 @@ pub fn run_as_root(argv: &[String]) -> i32 {
     };
     let (op, packages) = parsed;
 
-    let mut cmd = apt_cmd(op, &packages);
-    // 直接继承 stdout/stderr：pkexec 主进程会通过管道逐行读取。
-    let status = match cmd.status() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("PrivHelper 执行 apt-get 失败: {e}");
-            return 3; // 子进程拉起失败 → 约定退出码 3
-        }
-    };
-    status.code().unwrap_or(1)
+    // helper 直接继承 stdout/stderr：pkexec 主进程会通过管道逐行读取。
+    // 取消监听与进程组信号在 run_apt_interruptible 内完成。
+    let (code, _cancelled) = run_apt_interruptible(op, &packages);
+    code
 }
 
 #[cfg(test)]
@@ -297,5 +445,84 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
         assert!(args.contains(&"autoremove".to_string()));
         assert!(!args.contains(&"bash".to_string()));
+    }
+
+    // ---- US-UIR-05b：取消通道 ----
+
+    #[test]
+    fn cancel_watcher_ignores_eof() {
+        // GUI 退出/管道关闭不是取消——否则正在写 dpkg 的安装会被误杀
+        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
+        let flag = AtomicBool::new(false);
+        watch_cancel(&mut reader, &flag);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancel_watcher_accepts_exact_cancel_line() {
+        let mut reader = std::io::Cursor::new(b"hello\nCANCEL\n".to_vec());
+        let flag = AtomicBool::new(false);
+        watch_cancel(&mut reader, &flag);
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancel_watcher_ignores_unknown_commands() {
+        // helper 的控制通道只提供取消，不接受任何其他指令
+        let mut reader = std::io::Cursor::new(b"cancel\nKILL\nCANCEL-NOW\n".to_vec());
+        let flag = AtomicBool::new(false);
+        watch_cancel(&mut reader, &flag);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn apt_args_update_branch_skips_dash_y() {
+        // update 曾走提前 return 分支：现在分支只在纯参数函数里，
+        // apt_cmd 单一路径必然设置 stdin(null)，不会再漏掉取消控制管道。
+        let args = apt_args(CommandOp::Update, &[]);
+        assert_eq!(
+            args[0], "update",
+            "首个参数必须是子命令"
+        );
+        assert!(!args.contains(&"-y".to_string()));
+        assert!(args.contains(&"Dir::Etc::sourceparts=/etc/apt/sources.list.d".to_string()));
+    }
+
+    #[test]
+    fn wait_with_cancel_sends_sigterm_to_process_group() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pgid = child.id() as i32;
+        assert!(pgid > 1);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            f.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let (code, cancelled) = wait_with_cancel(&mut child, pgid, &flag);
+        assert!(cancelled, "应识别为取消");
+        assert_eq!(code, EXIT_CANCELLED);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SIGTERM 后应快速退出，实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_with_cancel_returns_normal_exit_code() {
+        let mut child = Command::new("true").process_group(0).spawn().expect("spawn true");
+        let pgid = child.id() as i32;
+        let flag = AtomicBool::new(false);
+        let (code, cancelled) = wait_with_cancel(&mut child, pgid, &flag);
+        assert!(!cancelled);
+        assert_eq!(code, 0);
     }
 }

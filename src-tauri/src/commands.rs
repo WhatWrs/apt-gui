@@ -148,17 +148,38 @@ pub async fn resolve_changes(
         .map_err(|e| format!("预演任务失败: {e}"))?
 }
 
+/// 校验前端生成的 run_id（US-UIR-05b）。
+///
+/// 只允许 `[A-Za-z0-9-]`、非空、≤64。run_id 仅用于把取消请求绑定到本次执行，
+/// 不参与命令拼接；此处与 priv_proxy 双重校验，命令层尽早给出可读错误。
+fn validate_run_id(run_id: &str) -> Result<(), WriteError> {
+    if run_id.is_empty()
+        || run_id.len() > 64
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(WriteError::Failed {
+            message: "非法的 run_id".into(),
+        });
+    }
+    Ok(())
+}
+
 /// IF-05：刷新包索引（FR-10，逐源返回结果）。
 ///
 /// 经提权执行（写 lists 需 root）；实时输出逐行 emit `txn://output`。
+/// `run_id` 由前端生成，用于把「取消执行」绑定到本次运行（US-UIR-05b）。
 #[tauri::command]
 pub async fn refresh_lists(
     state: State<'_, AptBackend>,
     app: AppHandle,
+    run_id: String,
 ) -> Result<Vec<SourceRefresh>, WriteError> {
+    validate_run_id(&run_id)?;
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        backend.refresh_lists(&mut |line: &str| {
+        backend.refresh_lists(&run_id, &mut |line: &str| {
             let _ = app.emit(EVENT_OUTPUT, line);
         })
     })
@@ -168,28 +189,49 @@ pub async fn refresh_lists(
 
 /// IF-04：执行已确认的事务（M5 起经提权 + 实时反馈）。
 ///
-/// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）。
+/// 参数：txn（resolve 返回的完整事务对象，含 txn_id 与变更集）；
+/// `run_id` 用于绑定「取消执行」请求（US-UIR-05b）。
 /// 实时输出逐行 emit `txn://output`（FR-07）。
-/// 失败返回结构化 [`WriteError`]：前端按 `kind` 分支（busy/lockheld/previewdrifted/failed）。
+/// 失败返回结构化 [`WriteError`]：前端按 `kind` 分支
+/// （busy/lockheld/previewdrifted/cancelled/failed）。
 #[tauri::command]
 pub async fn apply_transaction(
     state: State<'_, AptBackend>,
     app: AppHandle,
     txn: Transaction,
+    run_id: String,
 ) -> Result<Transaction, WriteError> {
     if !is_valid_pkg_name(&txn.txn_id) && !txn.txn_id.starts_with("txn-") {
         return Err(WriteError::Failed {
             message: "非法的事务 id".into(),
         });
     }
+    validate_run_id(&run_id)?;
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        backend.apply_transaction(&txn, &mut |line: &str| {
+        backend.apply_transaction(&txn, &run_id, &mut |line: &str| {
             let _ = app.emit(EVENT_OUTPUT, line);
         })
     })
     .await
     .map_err(|e| WriteError::Failed { message: format!("执行任务失败: {e}") })?
+}
+
+/// US-UIR-05b：请求中断当前执行。
+///
+/// 只向 `run_id` 匹配的执行发送取消信号；`Ok(false)` 表示通道已关闭
+/// （执行已结束，取消无意义但不算失败）。
+#[tauri::command]
+pub fn cancel_run(state: State<'_, AptBackend>, run_id: String) -> Result<bool, String> {
+    if run_id.is_empty()
+        || run_id.len() > 64
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("非法的 run_id".into());
+    }
+    state.cancel_run(&run_id)
 }
 
 /// IF-06：读取包管理历史（FR-08）。

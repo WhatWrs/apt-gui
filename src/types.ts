@@ -146,6 +146,7 @@ export type WriteErrorKind =
   | "busy" // 本工具另一写操作持锁
   | "lockheld" // 外部进程（unattended-upgrades 等）持 dpkg 锁
   | "previewdrifted" // 预览后系统状态变化
+  | "cancelled" // 用户请求中断（US-UIR-05b）
   | "failed"; // 真实执行失败
 
 /// 写操作结构化错误（后端返回 `Err` 时 Tauri 序列化为该形状）

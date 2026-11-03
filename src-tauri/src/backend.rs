@@ -88,13 +88,15 @@ pub trait Backend: Send + Sync {
     /// 执行一次已确认的事务（对应 IF-04 apply_transaction）。
     ///
     /// 入参为 resolve 生成的 [`Transaction`]（含 txn_id 与变更集）。
+    /// `run_id` 由调用方生成，用于把「取消请求」绑定到本次执行（US-UIR-05b）。
     /// **实时反馈**：执行期间的 stdout 逐行经 `on_output` 回调（FR-07），
     /// 供命令层转成 `txn://output` 事件推给 UI。成功返回 state=done 的事务，
-    /// 失败返回结构化 [`WriteError`]（M6：可区分 Busy/LockHeld/真实失败）。
+    /// 失败返回结构化 [`WriteError`]（M6：可区分 Busy/LockHeld/Cancelled/真实失败）。
     /// M5 起经提权（pkexec + helper）root 执行。
     fn apply_transaction(
         &self,
         txn: &Transaction,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Transaction, WriteError>;
 
@@ -102,9 +104,11 @@ pub trait Backend: Send + Sync {
     ///
     /// 逐源返回刷新结果，前端可据此展示哪些源成功/失败。不改已装包，仅刷新候选索引。
     /// 经提权执行（写 lists 需要 root），实时输出逐行经 `on_output` 回调。
+    /// `run_id` 语义同 [`Backend::apply_transaction`]。
     /// M6 起返回结构化 [`WriteError`]（Busy/LockHeld 走等待-取消 UI）。
     fn refresh_lists(
         &self,
+        run_id: &str,
         on_output: &mut dyn FnMut(&str),
     ) -> Result<Vec<SourceRefresh>, WriteError>;
 

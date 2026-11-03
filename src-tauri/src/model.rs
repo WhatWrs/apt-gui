@@ -317,6 +317,13 @@ pub enum WriteError {
     },
     /// 预览后系统状态已变化，re-resolve 与 pending 变更集不一致
     PreviewDrifted,
+    /// 用户请求中断，执行已停止（US-UIR-05b）。
+    ///
+    /// 注意：这不代表系统状态一定干净；调用方必须随后触发 broken 检测（NFR-06）。
+    Cancelled {
+        /// 面向用户的说明
+        message: String,
+    },
     /// 真实执行失败
     Failed {
         /// 面向用户的错误信息
@@ -334,6 +341,7 @@ impl std::fmt::Display for WriteError {
             Self::PreviewDrifted => {
                 write!(f, "预览后系统状态可能已变化，请重新预览")
             }
+            Self::Cancelled { message } => write!(f, "{message}"),
             Self::Failed { message } => write!(f, "{message}"),
         }
     }

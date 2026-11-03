@@ -42,14 +42,27 @@ export function resolveChanges(
   return invoke<Transaction>("resolve_changes", { op, packages });
 }
 
-/// IF-04：执行已确认事务（M3 降权跑通）
-export function applyTransaction(txn: Transaction): Promise<Transaction> {
-  return invoke<Transaction>("apply_transaction", { txn });
+/// IF-04：执行已确认事务（M5 提权执行）
+///
+/// `runId` 由前端生成（UUID），后端用它把「取消执行」绑定到本次运行，
+/// 避免晚到的取消误伤下一次执行（US-UIR-05b）。
+export function applyTransaction(
+  txn: Transaction,
+  runId: string
+): Promise<Transaction> {
+  return invoke<Transaction>("apply_transaction", { txn, runId });
 }
 
 /// IF-05：刷新包索引（FR-10，逐源返回结果）
-export function refreshLists(): Promise<SourceRefresh[]> {
-  return invoke<SourceRefresh[]>("refresh_lists");
+export function refreshLists(runId: string): Promise<SourceRefresh[]> {
+  return invoke<SourceRefresh[]>("refresh_lists", { runId });
+}
+
+/// US-UIR-05b：请求中断当前执行。
+///
+/// `Ok(false)` 表示执行已结束、控制通道已关闭（取消自然失效，不算错误）。
+export function cancelRun(runId: string): Promise<boolean> {
+  return invoke<boolean>("cancel_run", { runId });
 }
 
 /// IF-07：检测 broken 包（NFR-06 / FLOW-03）
@@ -81,7 +94,11 @@ export function parseWriteError(err: unknown): WriteError {
   if (err && typeof err === "object" && "kind" in err) {
     const obj = err as Record<string, unknown>;
     const kind = obj.kind as WriteError["kind"];
-    if (["busy", "lockheld", "previewdrifted", "failed"].includes(kind)) {
+    if (
+      ["busy", "lockheld", "previewdrifted", "cancelled", "failed"].includes(
+        kind
+      )
+    ) {
       return {
         kind,
         holder: typeof obj.holder === "string" ? obj.holder : undefined,

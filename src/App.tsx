@@ -28,12 +28,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { copyToClipboard } from "@/lib/clipboard";
 import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
 import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
 import { LockWaitDialog, type LockWaitState } from "@/components/LockWaitDialog";
 import { SettingsDialog } from "@/components/settings-dialog";
 import {
   applyTransaction,
+  cancelRun,
   detectBroken,
   getHistory,
   getPackageDetail,
@@ -92,6 +94,21 @@ function StatusBadge({ status }: { status: PackageStatus }) {
   );
 }
 
+/**
+ * 生成一次执行的唯一 id（US-UIR-05b）。
+ *
+ * 后端只接受 `[A-Za-z0-9-]`、≤64 字符。取消请求必须带同一个 id，
+ * 用于把「取消」绑定到本次执行，避免晚到的取消误伤下一次执行。
+ */
+function newRunId(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid;
+  return `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** broken 包修复命令（D5：本期只提供可复制命令，不做一键修复） */
+const REPAIR_CMD = "sudo dpkg --configure -a";
+
 export default function App() {
   const [packages, setPackages] = useState<PackageEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -142,6 +159,9 @@ export default function App() {
 
   // M6：Busy/LockHeld 等待-取消对话框（FLOW-02）
   const [lockWait, setLockWait] = useState<LockWaitState | null>(null);
+
+  // UI-R5 / US-UIR-05b：已发出「中断」请求、等待 apt/dpkg 退出
+  const [cancelling, setCancelling] = useState(false);
 
   // M6：切换历史标签页时懒加载
   const loadHistory = useCallback(async () => {
@@ -246,6 +266,74 @@ export default function App() {
       setInstalledCount(null);
     }
   }, []);
+
+  // UI-R5 / US-UIR-05b：中断后的一致性检查与修复提示。
+  //
+  // 中断不代表系统状态干净：dpkg 可能停在「已解包未配置」。
+  // 因此必须立刻 detect_broken（NFR-06），并在有损坏时给出可复制的修复命令。
+  // D5：本期只提供复制命令，不做一键修复 UI。
+  const copyRepairCommand = async () => {
+    const ok = await copyToClipboard(REPAIR_CMD);
+    if (ok) {
+      toast.success("修复命令已复制，请在终端执行。");
+    } else {
+      toast.error(`复制失败，请手动执行：${REPAIR_CMD}`);
+    }
+  };
+
+  const afterCancelled = async (label: string) => {
+    try {
+      const report = await detectBroken();
+      if (report.has_broken) {
+        setBrokenNotice(report.detail);
+        toast.error(`${label}已中断，但检测到系统存在未完成的配置状态。`, {
+          description: "请执行修复命令后再继续安装/卸载操作。",
+          duration: 15000,
+          action: {
+            label: "复制修复命令",
+            onClick: () => void copyRepairCommand(),
+          },
+        });
+      } else {
+        toast.info(
+          `已中断${label}；当前未检测到受损包。若之后出现异常，可执行 ${REPAIR_CMD}。`
+        );
+      }
+    } catch (e) {
+      // 检测本身失败不影响主流程，但必须如实告知用户没查到
+      toast.warning(
+        `${label}已中断，但损坏检测失败：${String(e)}。建议手动执行 ${REPAIR_CMD}。`
+      );
+    } finally {
+      void load(query, view, false);
+      void refreshInstalledCount();
+    }
+  };
+
+  // UI-R5 / US-UIR-05b：向当前执行发送中断请求。
+  //
+  // 返回 true = 请求已投递（或任务已结束，无需重试）；false = 尚未进入可中断阶段，
+  // 调用方应恢复按钮让用户稍后再试——绝不静默丢弃用户的取消意图。
+  const handleCancelRun = async (): Promise<boolean> => {
+    const runId = liveRun?.runId;
+    if (!runId) return false;
+    setCancelling(true);
+    try {
+      const delivered = await cancelRun(runId);
+      if (delivered) {
+        toast.info("已发送中断请求，等待 apt/dpkg 退出…");
+      } else {
+        toast.info("任务已结束，无需中断。");
+      }
+      return true;
+    } catch (e) {
+      // 典型情形：后端仍在预演/取锁，helper 尚未拉起，暂无控制通道
+      toast.info(`执行尚未进入可中断阶段，请稍后再试一次。（${String(e)}）`);
+      return false;
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   // 首次加载：先读持久化偏好（US-UIR-02），用它决定首屏默认视图；再加载包列表
   useEffect(() => {
@@ -366,10 +454,19 @@ export default function App() {
     setRefreshError(null);
     setRefreshResult(null);
     // M5：打开实时输出面板，采集 apt update 逐行输出
-    setLiveRun({ title: "刷新软件源", lines: [], running: true, status: "running" });
+    const runId = newRunId();
+    setLiveRun({
+      title: "刷新软件源",
+      lines: [],
+      running: true,
+      status: "running",
+      runId,
+      // update 不改变已安装包状态，中断风险低：直接取消，不问
+      cancelNeedsConfirm: false,
+    });
     setLiveRunOpen(true);
     try {
-      const sources = await refreshLists();
+      const sources = await refreshLists(runId);
       setRefreshResult(sources);
       setLiveRun((p) =>
         p ? { ...p, running: false, status: "done" } : p
@@ -378,6 +475,22 @@ export default function App() {
       void load(query, view, false);
       void refreshInstalledCount();
     } catch (e) {
+      // US-UIR-05b：用户中断不是失败——走中断后的状态检查流程
+      const werr = parseWriteError(e);
+      if (werr.kind === "cancelled") {
+        setLiveRun((p) =>
+          p
+            ? {
+                ...p,
+                running: false,
+                status: "cancelled",
+                lines: [...p.lines, "", `[已中断] ${werr.message ?? "已按请求中断。"}`],
+              }
+            : p
+        );
+        void afterCancelled("刷新软件源");
+        return;
+      }
       // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 doRefresh）
       if (handleWriteError(e, () => void doRefresh())) return;
       setRefreshError(String(e));
@@ -399,7 +512,16 @@ export default function App() {
   // M4：清理缓存（clean，豁免预览，直接执行）
   const doClean = async () => {
     setCleaning(true);
-    setLiveRun({ title: "清理缓存", lines: [], running: true, status: "running" });
+    let runId = newRunId();
+    setLiveRun({
+      title: "清理缓存",
+      lines: [],
+      running: true,
+      status: "running",
+      runId,
+      // clean 只删缓存文件，不触及包状态：直接取消，不问
+      cancelNeedsConfirm: false,
+    });
     setLiveRunOpen(true);
     const cleanTxn = (): Transaction => ({
       txn_id: "clean-direct",
@@ -413,9 +535,12 @@ export default function App() {
       state: "pending",
     });
     const run = async () => {
+      // 重试（Busy/LockHeld 后）换新 run_id：上一次并未真正执行，旧 id 已失效
+      runId = newRunId();
+      setLiveRun((p) => (p ? { ...p, runId } : p));
       try {
         // clean 无变更预览，直接构造一个空事务走 apply（后端 run_clean）
-        const done = await applyTransaction(cleanTxn());
+        const done = await applyTransaction(cleanTxn(), runId);
         // UI-R4 / US-UIR-03：单句结果走 sonner，结构化输出仍留在实时面板
         const viewOutput = {
           action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
@@ -437,6 +562,22 @@ export default function App() {
             : p
         );
       } catch (e) {
+        // US-UIR-05b：用户中断 → 中断态 + 一致性检查
+        const werr = parseWriteError(e);
+        if (werr.kind === "cancelled") {
+          setLiveRun((p) =>
+            p
+              ? {
+                  ...p,
+                  running: false,
+                  status: "cancelled",
+                  lines: [...p.lines, "", `[已中断] ${werr.message ?? "已按请求中断。"}`],
+                }
+              : p
+          );
+          void afterCancelled("清理缓存");
+          return;
+        }
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 clean）
         if (handleWriteError(e, () => void run())) return;
         toast.error(`清理失败：${String(e)}`, {
@@ -465,16 +606,23 @@ export default function App() {
     // 确认后立即关闭预览弹窗，转入实时执行面板（避免两弹窗叠加）
     setPreview(null);
     // M5：打开实时输出面板，采集 apt 逐行输出（FR-07）
+    let runId = newRunId();
     setLiveRun({
       title: `${label}操作`,
       lines: [],
       running: true,
       status: "running",
+      runId,
+      // 包操作中断可能留下「已解包未配置」中间态：必须二次确认
+      cancelNeedsConfirm: true,
     });
     setLiveRunOpen(true);
     const run = async () => {
+      // 重试（Busy/LockHeld 后）换新 run_id：上一次并未真正执行，旧 id 已失效
+      runId = newRunId();
+      setLiveRun((p) => (p ? { ...p, runId } : p));
       try {
-        const done = await applyTransaction(txn);
+        const done = await applyTransaction(txn, runId);
         // UI-R4 / US-UIR-03：单句结果走 sonner，逐行细节仍留在实时面板
         const viewOutput = {
           action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
@@ -502,6 +650,22 @@ export default function App() {
         // 刷新列表状态（安装/卸载/升级后 status 变化）
         void load(query, view, false);
       } catch (e) {
+        // US-UIR-05b：用户中断 → 中断态 + 一致性检查（包操作尤其重要）
+        const werr = parseWriteError(e);
+        if (werr.kind === "cancelled") {
+          setLiveRun((p) =>
+            p
+              ? {
+                  ...p,
+                  running: false,
+                  status: "cancelled",
+                  lines: [...p.lines, "", `[已中断] ${werr.message ?? "已按请求中断。"}`],
+                }
+              : p
+          );
+          void afterCancelled(`${label}操作`);
+          return;
+        }
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 apply）
         if (handleWriteError(e, () => void run())) return;
         setPreviewError(String(e));
@@ -937,7 +1101,9 @@ export default function App() {
                   ? "bg-amber-500"
                   : liveRun.status === "failed"
                     ? "bg-red-500"
-                    : "bg-emerald-600"
+                    : liveRun.status === "cancelled"
+                      ? "bg-amber-600"
+                      : "bg-emerald-600"
               )}
             />
             <span className="max-w-[10rem] truncate">
@@ -1074,6 +1240,8 @@ export default function App() {
       <LiveRunDialog
         liveRun={liveRun}
         open={liveRunOpen}
+        onCancel={handleCancelRun}
+        cancelling={cancelling}
         onClose={() => {
           // UI-R4 / US-UIR-05a：执行中关闭面板仅是「收起」，后台任务继续；
           // liveRun 保留不丢，可从底部状态栏重新打开（UI-R5 修复）。
