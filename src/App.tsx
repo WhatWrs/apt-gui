@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { toast } from "sonner";
 import {
   Search,
   RefreshCw,
@@ -93,7 +94,6 @@ export default function App() {
   const [applying, setApplying] = useState(false);
   /** 高风险操作（dist-upgrade）二次确认是否已点过 */
   const [riskConfirmed, setRiskConfirmed] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
 
   // M4：源刷新状态 + 清理缓存（豁免预览，直接执行）
   const [refreshing, setRefreshing] = useState(false);
@@ -287,7 +287,6 @@ export default function App() {
     setRiskConfirmed(false);
     setPreviewLoading(true);
     setPreviewError(null);
-    setResult(null);
 
     void (async () => {
       try {
@@ -309,7 +308,6 @@ export default function App() {
     setRiskConfirmed(false);
     setPreviewLoading(true);
     setPreviewError(null);
-    setResult(null);
 
     void (async () => {
       try {
@@ -376,9 +374,12 @@ export default function App() {
       try {
         // clean 无变更预览，直接构造一个空事务走 apply（后端 run_clean）
         const done = await applyTransaction(cleanTxn());
-        setResult(
-          done.state === "done" ? "缓存已清理。" : `清理返回状态：${done.state}。`
-        );
+        // UI-R4 / US-UIR-03：单句结果走 sonner，结构化输出仍留在实时面板
+        if (done.state === "done") {
+          toast.success("缓存已清理。");
+        } else {
+          toast.error(`清理返回状态：${done.state}。`);
+        }
         setLiveRun((p) =>
           p
             ? {
@@ -392,7 +393,7 @@ export default function App() {
       } catch (e) {
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 clean）
         if (handleWriteError(e, () => void run())) return;
-        setResult(`清理失败：${String(e)}`);
+        toast.error(`清理失败：${String(e)}`);
         setLiveRun((p) =>
           p
             ? { ...p, running: false, status: "failed", lines: [...p.lines, "", `[失败] ${String(e)}`] }
@@ -425,9 +426,12 @@ export default function App() {
     const run = async () => {
       try {
         const done = await applyTransaction(txn);
-        setResult(
-          done.state === "done" ? `${label}操作已完成。` : `操作返回状态：${done.state}。`
-        );
+        // UI-R4 / US-UIR-03：单句结果走 sonner，逐行细节仍留在实时面板
+        if (done.state === "done") {
+          toast.success(`${label}操作已完成。`);
+        } else {
+          toast.error(`操作返回状态：${done.state}。`);
+        }
         setLiveRun((p) =>
           p
             ? {
@@ -934,15 +938,17 @@ export default function App() {
         }}
       />
 
-      {/* 操作结果反馈 */}
-      {result && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded bg-card px-4 py-2 text-sm shadow-lg">
-          {result}
-        </div>
-      )}
-
       {/* M5：实时输出面板（FR-07，UI-R1 抽为 LiveRunDialog） */}
-      <LiveRunDialog liveRun={liveRun} onClose={() => setLiveRun(null)} />
+      <LiveRunDialog
+        liveRun={liveRun}
+        onClose={() => {
+          // UI-R4 / US-UIR-05a：执行中关闭面板仅是「收起」，后台任务继续
+          if (liveRun?.running) {
+            toast.info("面板已关闭，操作仍在后台进行。");
+          }
+          setLiveRun(null);
+        }}
+      />
 
       {/* M6：Busy/LockHeld 等待-取消对话框（FLOW-02，UI-R1 抽为 LockWaitDialog） */}
       <LockWaitDialog

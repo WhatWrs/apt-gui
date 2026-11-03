@@ -4,7 +4,7 @@
 // 行数据经父组件监听的 txn://output 事件流持续追加。
 
 import { useEffect, useRef } from "react";
-import { Terminal, Loader2, CheckCircle2, XCircle } from "lucide-react";
+import { Terminal, Loader2, CheckCircle2, XCircle, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -50,7 +50,7 @@ export function LiveRunDialog({ liveRun, onClose }: LiveRunDialogProps) {
           </DialogTitle>
           <DialogDescription>
             {liveRun?.running
-              ? "正在提权执行，输出逐行显示…"
+              ? "正在提权执行，输出逐行显示…关闭面板不会中断操作，任务将继续在后台运行。"
               : liveRun?.status === "done"
                 ? "操作已完成。"
                 : "操作失败。请查看输出定位原因。"}
@@ -83,9 +83,22 @@ export function LiveRunDialog({ liveRun, onClose }: LiveRunDialogProps) {
               <XCircle className="h-4 w-4" /> 失败
             </span>
           )}
-          <Button variant="outline" onClick={onClose} disabled={liveRun?.running}>
-            {liveRun?.running ? "执行中…" : "关闭"}
-          </Button>
+          {liveRun?.running ? (
+            // UI-R4 / US-UIR-05a：本期只做「关闭面板」语义，真实中断留 05b。
+            // 文案遵守约束 C6：必须如实说明操作仍在后台进行，不得暗示已取消。
+            <Button
+              variant="outline"
+              onClick={onClose}
+              title="关闭面板；操作仍在后台进行"
+            >
+              <Square className="mr-1.5 h-3.5 w-3.5" />
+              关闭面板（后台继续）
+            </Button>
+          ) : (
+            <Button variant="outline" onClick={onClose}>
+              关闭
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

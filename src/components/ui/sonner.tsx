@@ -1,13 +1,13 @@
-import { useTheme } from "next-themes"
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
 
+// UI-R4：浅色单一直源（约束 C5，本期不做 dark mode）。
+// 不引 next-themes（无 Provider 时 useTheme 会抛错），主题直接固定为 light，
+// 颜色 token 由 styles.css 的 --popover 等浅色变量提供。
 const Toaster = ({ ...props }: ToasterProps) => {
-  const { theme = "system" } = useTheme()
-
   return (
     <Sonner
-      theme={theme as ToasterProps["theme"]}
+      theme="light"
       className="toaster group"
       icons={{
         success: (

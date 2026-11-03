@@ -2,7 +2,9 @@
 //
 // 状态由父组件持有，本组件只负责渲染 + 转发交互。不含业务逻辑。
 
-import { Loader2, XCircle } from "lucide-react";
+import { useState } from "react";
+import { Loader2, XCircle, Copy, Check } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { formatBytes, formatDelta } from "@/lib/format";
+import { copyToClipboard } from "@/lib/clipboard";
 import {
   changeActionLabel,
   changeActionTone,
@@ -54,6 +57,21 @@ export function PreviewDialog({
   onPrimaryClick,
 }: PreviewDialogProps) {
   const txn = preview?.txn ?? null;
+  // UI-R4 / US-UIR-04：等效命令复制后的短暂「已复制」态
+  const [copied, setCopied] = useState(false);
+
+  // UI-R4 / US-UIR-04：一键复制等效命令（AC-FR12-01）
+  const handleCopyCmd = async () => {
+    if (!txn?.equivalent_cmd) return;
+    const ok = await copyToClipboard(txn.equivalent_cmd);
+    if (ok) {
+      setCopied(true);
+      toast.success("等效命令已复制到剪贴板");
+      setTimeout(() => setCopied(false), 1500);
+    } else {
+      toast.error("复制失败，请手动选择复制");
+    }
+  };
 
   return (
     <Dialog open={preview !== null} onOpenChange={(o) => !o && onClose()}>
@@ -173,8 +191,29 @@ export function PreviewDialog({
             )}
 
             {txn.equivalent_cmd && (
-              <div className="rounded bg-muted/60 px-3 py-2 font-mono text-xs">
-                {txn.equivalent_cmd}
+              <div>
+                <div className="mb-1 text-xs font-medium text-muted-foreground">
+                  等效命令（可复制）
+                </div>
+                <div className="flex items-start gap-2">
+                  <code className="min-w-0 flex-1 overflow-x-auto rounded bg-muted/60 px-3 py-2 font-mono text-xs">
+                    {txn.equivalent_cmd}
+                  </code>
+                  {/* UI-R4 / US-UIR-04：一键复制完整 apt 命令行 */}
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    onClick={() => void handleCopyCmd()}
+                    title="复制等效命令"
+                    aria-label="复制等效命令"
+                  >
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 text-green-700" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                </div>
               </div>
             )}
           </div>
