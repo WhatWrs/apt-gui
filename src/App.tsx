@@ -126,6 +126,9 @@ export default function App() {
 
   // M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出，非单一转圈）
   const [liveRun, setLiveRun] = useState<LiveRunState | null>(null);
+  // UI-R5 修复：面板「可见性」与「运行状态」分离。
+  // 关闭面板只隐藏，不丢弃输出；后台完成后可从状态栏或 toast 重新打开。
+  const [liveRunOpen, setLiveRunOpen] = useState(false);
   // M5：NFR-06 启动检测 broken 包，检出时顶部提示修复入口
   const [brokenNotice, setBrokenNotice] = useState<string | null>(null);
 
@@ -364,6 +367,7 @@ export default function App() {
     setRefreshResult(null);
     // M5：打开实时输出面板，采集 apt update 逐行输出
     setLiveRun({ title: "刷新软件源", lines: [], running: true, status: "running" });
+    setLiveRunOpen(true);
     try {
       const sources = await refreshLists();
       setRefreshResult(sources);
@@ -396,6 +400,7 @@ export default function App() {
   const doClean = async () => {
     setCleaning(true);
     setLiveRun({ title: "清理缓存", lines: [], running: true, status: "running" });
+    setLiveRunOpen(true);
     const cleanTxn = (): Transaction => ({
       txn_id: "clean-direct",
       op: "clean",
@@ -412,11 +417,14 @@ export default function App() {
         // clean 无变更预览，直接构造一个空事务走 apply（后端 run_clean）
         const done = await applyTransaction(cleanTxn());
         // UI-R4 / US-UIR-03：单句结果走 sonner，结构化输出仍留在实时面板
+        const viewOutput = {
+          action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+        };
         if (done.state === "done") {
-          toast.success("缓存已清理。");
+          toast.success("缓存已清理。", viewOutput);
           void refreshInstalledCount();
         } else {
-          toast.error(`清理返回状态：${done.state}。`);
+          toast.error(`清理返回状态：${done.state}。`, viewOutput);
         }
         setLiveRun((p) =>
           p
@@ -431,7 +439,9 @@ export default function App() {
       } catch (e) {
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 clean）
         if (handleWriteError(e, () => void run())) return;
-        toast.error(`清理失败：${String(e)}`);
+        toast.error(`清理失败：${String(e)}`, {
+          action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+        });
         setLiveRun((p) =>
           p
             ? { ...p, running: false, status: "failed", lines: [...p.lines, "", `[失败] ${String(e)}`] }
@@ -461,15 +471,19 @@ export default function App() {
       running: true,
       status: "running",
     });
+    setLiveRunOpen(true);
     const run = async () => {
       try {
         const done = await applyTransaction(txn);
         // UI-R4 / US-UIR-03：单句结果走 sonner，逐行细节仍留在实时面板
+        const viewOutput = {
+          action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+        };
         if (done.state === "done") {
-          toast.success(`${label}操作已完成。`);
+          toast.success(`${label}操作已完成。`, viewOutput);
           void refreshInstalledCount();
         } else {
-          toast.error(`操作返回状态：${done.state}。`);
+          toast.error(`操作返回状态：${done.state}。`, viewOutput);
         }
         setLiveRun((p) =>
           p
@@ -491,6 +505,9 @@ export default function App() {
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 apply）
         if (handleWriteError(e, () => void run())) return;
         setPreviewError(String(e));
+        toast.error(`操作失败：${String(e)}`, {
+          action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+        });
         setLiveRun((p) =>
           p
             ? { ...p, running: false, status: "failed", lines: [...p.lines, "", `[失败] ${String(e)}`] }
@@ -905,6 +922,31 @@ export default function App() {
           />
           {loading ? "索引加载中" : error ? "索引异常" : "索引就绪"}
         </span>
+        {/* 后台任务入口：面板关闭后仍可从这里重新打开（不自动弹窗打扰） */}
+        {liveRun && !liveRunOpen && (
+          <button
+            onClick={() => setLiveRunOpen(true)}
+            title="查看后台任务输出"
+            className="flex min-w-0 items-center gap-1 hover:text-foreground"
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "h-1.5 w-1.5 shrink-0 rounded-full",
+                liveRun.running
+                  ? "bg-amber-500"
+                  : liveRun.status === "failed"
+                    ? "bg-red-500"
+                    : "bg-emerald-600"
+              )}
+            />
+            <span className="max-w-[10rem] truncate">
+              {liveRun.running
+                ? `${liveRun.title}执行中…`
+                : `查看${liveRun.title}输出`}
+            </span>
+          </button>
+        )}
         <button
           onClick={() => setActiveTab("history")}
           className="hidden items-center gap-1 hover:text-foreground sm:inline-flex"
@@ -1031,12 +1073,17 @@ export default function App() {
       {/* M5：实时输出面板（FR-07，UI-R1 抽为 LiveRunDialog） */}
       <LiveRunDialog
         liveRun={liveRun}
+        open={liveRunOpen}
         onClose={() => {
-          // UI-R4 / US-UIR-05a：执行中关闭面板仅是「收起」，后台任务继续
+          // UI-R4 / US-UIR-05a：执行中关闭面板仅是「收起」，后台任务继续；
+          // liveRun 保留不丢，可从底部状态栏重新打开（UI-R5 修复）。
           if (liveRun?.running) {
-            toast.info("面板已关闭，操作仍在后台进行。");
+            toast.info("面板已关闭，操作仍在后台进行。可从底部状态栏重新打开。");
+            setLiveRunOpen(false);
+          } else {
+            setLiveRun(null);
+            setLiveRunOpen(false);
           }
-          setLiveRun(null);
         }}
       />
 

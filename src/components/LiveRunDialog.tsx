@@ -24,10 +24,12 @@ export interface LiveRunState {
 
 interface LiveRunDialogProps {
   liveRun: LiveRunState | null;
+  /** 面板是否可见；关闭只隐藏，不丢弃 liveRun（后台任务可重新打开） */
+  open: boolean;
   onClose: () => void;
 }
 
-export function LiveRunDialog({ liveRun, onClose }: LiveRunDialogProps) {
+export function LiveRunDialog({ liveRun, open, onClose }: LiveRunDialogProps) {
   const liveRef = useRef<HTMLDivElement>(null);
 
   // 面板新增行时自动滚动到底部
@@ -38,7 +40,7 @@ export function LiveRunDialog({ liveRun, onClose }: LiveRunDialogProps) {
   }, [liveRun?.lines]);
 
   return (
-    <Dialog open={liveRun !== null} onOpenChange={(o) => !o && onClose()}>
+    <Dialog open={open && liveRun !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
