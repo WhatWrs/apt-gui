@@ -13,6 +13,9 @@ import {
   Package as PackageIcon,
   ChevronDown,
   Settings as SettingsIcon,
+  ArrowUpCircle,
+  CheckCircle2,
+  Circle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -51,6 +54,7 @@ import type {
   HistoryEntry,
   PackageDetail as PackageDetailT,
   PackageEntry,
+  PackageStatus,
   SourceRefresh,
   Transaction,
   TxnOp,
@@ -71,9 +75,28 @@ const statusLabel = {
   upgradable: "可升级",
 } as const;
 
+/** 状态图标（US-UIR-07 / C4：不只靠色相区分状态） */
+const statusIcon = {
+  available: Circle,
+  installed: CheckCircle2,
+  upgradable: ArrowUpCircle,
+} as const;
+
+function StatusBadge({ status }: { status: PackageStatus }) {
+  const Icon = statusIcon[status];
+  return (
+    <Badge variant={statusVariant[status]}>
+      <Icon aria-hidden="true" />
+      {statusLabel[status]}
+    </Badge>
+  );
+}
+
 export default function App() {
   const [packages, setPackages] = useState<PackageEntry[]>([]);
   const [total, setTotal] = useState(0);
+  // UI-R5 / US-UIR-06：底部状态栏的「已安装数」，独立于当前视图筛选
+  const [installedCount, setInstalledCount] = useState<number | null>(null);
   const [query, setQuery] = useState("");
   // UI-R3 / US-UIR-02：默认视图由「全部」改「可升级」；首次启动用默认，随后按持久化偏好覆盖
   const [view, setView] = useState<ViewFilter>("upgradable");
@@ -210,6 +233,17 @@ export default function App() {
     []
   );
 
+  // UI-R5 / US-UIR-06：单独取「已安装数」——limit=1 只借 total，不拉全量列表
+  const refreshInstalledCount = useCallback(async () => {
+    try {
+      const page = await searchPackages("", "installed", 0, 1);
+      setInstalledCount(page.total);
+    } catch {
+      // 取不到时状态栏显示「—」，不阻塞主流程
+      setInstalledCount(null);
+    }
+  }, []);
+
   // 首次加载：先读持久化偏好（US-UIR-02），用它决定首屏默认视图；再加载包列表
   useEffect(() => {
     void (async () => {
@@ -224,6 +258,8 @@ export default function App() {
       }
       await load(query, initialView);
     })();
+    // UI-R5：底部状态栏的已安装数，与首屏列表并行获取
+    void refreshInstalledCount();
     // M5：NFR-06 启动检测 broken 包，检出时提示修复入口
     void detectBroken()
       .then((report) => {
@@ -336,6 +372,7 @@ export default function App() {
       );
       // 源刷新后候选版本可能变化，重载列表
       void load(query, view, false);
+      void refreshInstalledCount();
     } catch (e) {
       // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 doRefresh）
       if (handleWriteError(e, () => void doRefresh())) return;
@@ -377,6 +414,7 @@ export default function App() {
         // UI-R4 / US-UIR-03：单句结果走 sonner，结构化输出仍留在实时面板
         if (done.state === "done") {
           toast.success("缓存已清理。");
+          void refreshInstalledCount();
         } else {
           toast.error(`清理返回状态：${done.state}。`);
         }
@@ -429,6 +467,7 @@ export default function App() {
         // UI-R4 / US-UIR-03：单句结果走 sonner，逐行细节仍留在实时面板
         if (done.state === "done") {
           toast.success(`${label}操作已完成。`);
+          void refreshInstalledCount();
         } else {
           toast.error(`操作返回状态：${done.state}。`);
         }
@@ -651,10 +690,15 @@ export default function App() {
         </div>
       )}
 
-      {/* 主体：左列表 + 右详情 */}
+      {/* 主体：左列表 + 右详情（US-UIR-06：桌面 40/60，窄屏详情折叠为全屏页） */}
       <div className="flex min-h-0 flex-1">
         {/* 左侧列表 */}
-        <div className="flex w-1/2 min-w-0 flex-col border-r">
+        <div
+          className={cn(
+            "flex min-w-0 flex-col sm:w-2/5 sm:border-r",
+            selected ? "hidden sm:flex" : "flex w-full"
+          )}
+        >
           <div className="flex items-center justify-between px-4 py-2 text-sm text-muted-foreground">
             <span>共 {total.toLocaleString()} 个包</span>
             <button
@@ -703,9 +747,7 @@ export default function App() {
                           {pkg.version}
                         </div>
                       </div>
-                      <Badge variant={statusVariant[pkg.status]}>
-                        {statusLabel[pkg.status]}
-                      </Badge>
+                      <StatusBadge status={pkg.status} />
                     </div>
                   );
                 })}
@@ -714,8 +756,15 @@ export default function App() {
           </div>
         </div>
 
-        {/* 右侧详情 */}
-        <div className="w-1/2 min-w-0 overflow-y-auto bg-card">
+        {/* 右侧详情：桌面 60%；窄屏选中包时变为全屏详情页 */}
+        <div
+          className={cn(
+            "min-w-0 bg-card",
+            selected
+              ? "fixed inset-0 z-30 overflow-y-auto sm:static sm:z-auto sm:block sm:w-3/5"
+              : "hidden sm:block sm:w-3/5 sm:overflow-y-auto"
+          )}
+        >
           {!selected && (
             <div className="flex h-full items-center justify-center text-muted-foreground">
               从左侧选择一个包查看详情
@@ -723,11 +772,19 @@ export default function App() {
           )}
           {selected && (
             <div className="p-6">
+              {/* 窄屏全屏详情页的返回入口（桌面无意义） */}
+              <div className="sticky top-0 z-10 -mx-6 -mt-6 mb-4 flex items-center border-b bg-card px-2 py-1 sm:hidden">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelected(null)}
+                >
+                  ← 返回列表
+                </Button>
+              </div>
               <div className="mb-4 flex items-center gap-2">
                 <h2 className="text-xl font-semibold">{selected.name}</h2>
-                <Badge variant={statusVariant[selected.status]}>
-                  {statusLabel[selected.status]}
-                </Badge>
+                <StatusBadge status={selected.status} />
                 <div className="ml-auto flex items-center gap-2">
                   {selected.status === "available" && (
                     <Button
@@ -822,6 +879,39 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {/* UI-R5 / US-UIR-06：底部状态栏
+          范围调整（2026-11-03）：连接/提权状态无后端数据源，本期不展示，
+          只保留可验证的已安装数、当前视图数与索引状态，避免"装饰性绿灯"。 */}
+      <footer className="flex items-center gap-4 border-t bg-card px-4 py-1.5 text-xs text-muted-foreground">
+        <span>
+          已安装{" "}
+          {installedCount === null ? "—" : installedCount.toLocaleString()} 个
+        </span>
+        <span className="hidden sm:inline">
+          当前视图 {total.toLocaleString()} 个
+        </span>
+        <span className="ml-auto flex items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className={cn(
+              "h-1.5 w-1.5 rounded-full",
+              loading
+                ? "bg-amber-500"
+                : error
+                  ? "bg-red-500"
+                  : "bg-emerald-600"
+            )}
+          />
+          {loading ? "索引加载中" : error ? "索引异常" : "索引就绪"}
+        </span>
+        <button
+          onClick={() => setActiveTab("history")}
+          className="hidden items-center gap-1 hover:text-foreground sm:inline-flex"
+        >
+          <History className="h-3 w-3" /> 最近操作
+        </button>
+      </footer>
 
       </>
       )}
