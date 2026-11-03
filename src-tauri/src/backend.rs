@@ -11,8 +11,8 @@
 //! 真实装/卸可能因权限失败，但流程、错误码完整）。提权在 M5 引入。
 
 use crate::model::{
-    BrokenReport, HistoryEntry, PackageDetail, PackageEntry, Page, PackageStatus, SourceRefresh,
-    Transaction, TxnOp, WriteError,
+    BrokenReport, FileOwners, HistoryEntry, PackageDetail, PackageEntry, PackageFiles, Page,
+    PackageStatus, SourceRefresh, Transaction, TxnOp, WriteError,
 };
 
 /// 包名是否合法（防注入白名单）
@@ -42,6 +42,50 @@ pub fn validate_pkg_names(packages: &[String]) -> Result<(), String> {
         if !is_valid_pkg_name(p) {
             return Err(format!("非法的包名: {p}"));
         }
+    }
+    Ok(())
+}
+
+/// 包规格是否合法：`name` 或 `name:arch`（如 `libgl1:amd64`）。
+///
+/// 多架构包必须保留 `:arch`，否则 `dpkg -L` 会因歧义失败。
+/// 这里不复用/放宽 [`is_valid_pkg_name`]，避免写路径接受带冒号的包名。
+pub fn is_valid_pkg_spec(spec: &str) -> bool {
+    match spec.split_once(':') {
+        None => is_valid_pkg_name(spec),
+        Some((name, arch)) => {
+            is_valid_pkg_name(name)
+                && !arch.is_empty()
+                && arch.len() <= 32
+                && arch
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }
+    }
+}
+
+/// 文件归属查询的路径校验（FR-14 / IF-09）。
+///
+/// 只接受绝对路径；拒绝通配符与控制字符，避免把 dpkg 的 pattern 语法
+/// 暴露给用户，也避免把多行/终端控制序列带进 UI。
+pub fn validate_file_query_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("请输入要查询的绝对路径".into());
+    }
+    if path.len() > 4096 {
+        return Err("路径过长（最多 4096 字节）".into());
+    }
+    if !path.starts_with('/') {
+        return Err("请输入以 / 开头的绝对路径".into());
+    }
+    if path.chars().any(char::is_control) {
+        return Err("路径不能包含控制字符".into());
+    }
+    if path
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '\\'))
+    {
+        return Err("路径不支持通配符或转义字符（* ? [ ] \\）".into());
     }
     Ok(())
 }
@@ -124,4 +168,63 @@ pub trait Backend: Send + Sync {
     /// 实现方决定）与本工具自建审计，按时间倒序返回。`limit` 限制返回条数。
     /// 类型 [`HistoryEntry`] 发行版中立（NFR-10 / OI-06）。
     fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, String>;
+
+    /// 查询已安装包登记的文件/目录清单（IF-08，FR-14）。
+    ///
+    /// 只读、零提权；`package` 可为 `name` 或 `name:arch`。
+    /// 返回的是登记路径，不保证当前存在。
+    fn list_package_files(&self, package: &str) -> Result<PackageFiles, String>;
+
+    /// 查询某绝对路径由哪些已安装包登记（IF-09，FR-14）。
+    ///
+    /// 只读、零提权；无匹配返回空 `packages`，不视为错误。
+    fn find_file_owners(&self, path: &str) -> Result<FileOwners, String>;
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn valid_file_query_paths() {
+        assert!(validate_file_query_path("/usr/bin/bash").is_ok());
+        assert!(validate_file_query_path("/usr/share/doc/foo bar").is_ok());
+        assert!(validate_file_query_path("/").is_ok());
+    }
+
+    #[test]
+    fn rejects_relative_and_glob_paths() {
+        assert!(validate_file_query_path("").is_err());
+        assert!(validate_file_query_path("usr/bin/bash").is_err());
+        assert!(validate_file_query_path("*").is_err());
+        assert!(validate_file_query_path("/usr/*").is_err());
+        assert!(validate_file_query_path("/usr/bin/?").is_err());
+        assert!(validate_file_query_path("/usr/bin/[a]").is_err());
+        assert!(validate_file_query_path("/a\\b").is_err());
+        assert!(validate_file_query_path("/a\nb").is_err());
+
+        let too_long = format!("/{}", "a".repeat(4096));
+        assert!(validate_file_query_path(&too_long).is_err());
+    }
+
+    #[test]
+    fn valid_pkg_specs() {
+        assert!(is_valid_pkg_spec("bash"));
+        assert!(is_valid_pkg_spec("libc6:amd64"));
+        assert!(is_valid_pkg_spec("mesa-vulkan-drivers:i386"));
+        assert!(is_valid_pkg_spec("libstdc++6"));
+    }
+
+    #[test]
+    fn rejects_invalid_pkg_specs() {
+        assert!(!is_valid_pkg_spec(""));
+        assert!(!is_valid_pkg_spec(":amd64"));
+        assert!(!is_valid_pkg_spec("pkg:"));
+        assert!(!is_valid_pkg_spec("pkg:amd64:extra"));
+        assert!(!is_valid_pkg_spec("pkg:amd64/x"));
+        assert!(!is_valid_pkg_spec("rm -rf"));
+        assert!(!is_valid_pkg_spec("-x"));
+        assert!(!is_valid_pkg_spec("."));
+        assert!(!is_valid_pkg_spec(".."));
+    }
 }

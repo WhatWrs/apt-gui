@@ -45,6 +45,8 @@ pub fn run() {
             greet,
             commands::search_packages,
             commands::get_package_detail,
+            commands::list_package_files,
+            commands::find_file_owners,
             commands::resolve_changes,
             commands::apply_transaction,
             commands::cancel_run,

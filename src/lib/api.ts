@@ -3,9 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   BrokenReport,
+  FileOwners,
   HistoryEntry,
   PackageDetail,
   PackageEntry,
+  PackageFiles,
   Page,
   SourceRefresh,
   Transaction,
@@ -32,6 +34,16 @@ export function searchPackages(
 /// IF-02：获取包详情
 export function getPackageDetail(name: string): Promise<PackageDetail> {
   return invoke<PackageDetail>("get_package_detail", { name });
+}
+
+/// IF-08：查看已安装包登记的文件/目录清单（FR-14）
+export function listPackageFiles(name: string): Promise<PackageFiles> {
+  return invoke<PackageFiles>("list_package_files", { name });
+}
+
+/// IF-09：反查某绝对路径由哪些已安装包登记（FR-14）
+export function findFileOwners(path: string): Promise<FileOwners> {
+  return invoke<FileOwners>("find_file_owners", { path });
 }
 
 /// IF-03：预演写操作，返回待确认事务（不改系统）

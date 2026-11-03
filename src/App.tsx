@@ -16,6 +16,7 @@ import {
   ArrowUpCircle,
   CheckCircle2,
   Circle,
+  FileSearch,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,6 +34,10 @@ import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
 import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
 import { LockWaitDialog, type LockWaitState } from "@/components/LockWaitDialog";
 import { SettingsDialog } from "@/components/settings-dialog";
+import {
+  FileQueryView,
+  type FileQueryRequest,
+} from "@/components/FileQueryView";
 import {
   applyTransaction,
   cancelRun,
@@ -149,8 +154,13 @@ export default function App() {
   // M5：NFR-06 启动检测 broken 包，检出时顶部提示修复入口
   const [brokenNotice, setBrokenNotice] = useState<string | null>(null);
 
-  // M6：顶部标签页（包管理 | 历史）
-  const [activeTab, setActiveTab] = useState<"packages" | "history">("packages");
+  // 顶部标签页（包管理 | 历史 | 文件）
+  const [activeTab, setActiveTab] = useState<"packages" | "history" | "files">(
+    "packages"
+  );
+
+  // FR-14：详情页「文件清单」跳到文件页时携带的查询请求（nonce 触发一次性执行）
+  const [fileRequest, setFileRequest] = useState<FileQueryRequest | null>(null);
 
   // M6：历史页状态
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[] | null>(null);
@@ -183,6 +193,16 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]);
+
+  // FR-14：详情页快捷入口——切到文件页并立即查询该包。
+  // nonce 自增，保证连续点同一个包也能重新触发查询。
+  const openFiles = useCallback((name: string) => {
+    setFileRequest((prev) => ({
+      packageName: name,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setActiveTab("files");
+  }, []);
 
   // M6：写操作收到 Busy/LockHeld 时统一处理——弹等待-取消对话框
   //
@@ -709,6 +729,12 @@ export default function App() {
           icon={<History className="h-4 w-4" />}
           label="历史"
         />
+        <TabButton
+          active={activeTab === "files"}
+          onClick={() => setActiveTab("files")}
+          icon={<FileSearch className="h-4 w-4" />}
+          label="文件"
+        />
       </div>
 
       {activeTab === "packages" && (
@@ -967,6 +993,17 @@ export default function App() {
                 <h2 className="text-xl font-semibold">{selected.name}</h2>
                 <StatusBadge status={selected.status} />
                 <div className="ml-auto flex items-center gap-2">
+                  {(selected.status === "installed" ||
+                    selected.status === "upgradable") && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => openFiles(selected.name)}
+                    >
+                      <FileSearch className="mr-1 h-4 w-4" />
+                      文件清单
+                    </Button>
+                  )}
                   {selected.status === "available" && (
                     <Button
                       size="sm"
@@ -1215,6 +1252,11 @@ export default function App() {
             )}
           </div>
         </div>
+      )}
+
+      {/* FR-14：文件归属查询页（只读、零提权） */}
+      {activeTab === "files" && (
+        <FileQueryView initialRequest={fileRequest} />
       )}
 
       {/* M3：变更预览弹窗（UI-R1 抽为 PreviewDialog） */}

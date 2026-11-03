@@ -73,6 +73,39 @@ pub struct DetailExtensions {
     pub auto_marked: Option<bool>,
 }
 
+/// 已安装包登记的文件/目录清单（DATA-06，FR-14 / IF-08）。
+///
+/// 注意：这是 dpkg 登记的路径，**不保证当前存在**；目录项也会出现。
+#[derive(Debug, Clone, Serialize)]
+pub struct PackageFiles {
+    /// 实际查询的包规格；多架构回退时可能带 `:arch`
+    pub package: String,
+    /// dpkg 登记的路径（含目录），按 dpkg 输出顺序
+    pub files: Vec<String>,
+    /// 是否因实现上限截断
+    pub truncated: bool,
+}
+
+/// 某路径的所属包（DATA-07，FR-14 / IF-09）。
+#[derive(Debug, Clone, Serialize)]
+pub struct FileOwners {
+    /// 查询的绝对路径
+    pub path: String,
+    /// 完整包规格（可能带 `:arch`），去重后排序
+    pub packages: Vec<String>,
+    /// apt/dpkg 专有语义放扩展字段，遵循 NFR-10
+    pub extensions: FileQueryExtensions,
+}
+
+/// 文件归属查询的发行版扩展字段。
+///
+/// diversion 是 dpkg 专有概念，刻意不放进 [`FileOwners`] 主契约。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FileQueryExtensions {
+    /// 原始 diversion 行（如 `diversion by glx-diversions from: ...`）
+    pub diversions: Vec<String>,
+}
+
 /// 分页结果（对应 IF-01 search_packages 的输出承载）
 #[derive(Debug, Clone, Serialize)]
 pub struct Page<T> {

@@ -42,6 +42,28 @@ export interface PackageDetail {
   extensions: DetailExtensions;
 }
 
+/// 已安装包登记的文件/目录清单（对齐 model::PackageFiles）
+export interface PackageFiles {
+  /** 实际查询的包规格；多架构回退时可能带 :arch */
+  package: string;
+  /** dpkg 登记的路径（含目录），不保证当前存在 */
+  files: string[];
+  truncated: boolean;
+}
+
+/// 文件归属查询的 apt/dpkg 扩展字段（对齐 model::FileQueryExtensions）
+export interface FileQueryExtensions {
+  diversions: string[];
+}
+
+/// 某路径的所属包（对齐 model::FileOwners）
+export interface FileOwners {
+  path: string;
+  /** 完整包规格（可能带 :arch） */
+  packages: string[];
+  extensions: FileQueryExtensions;
+}
+
 /// 视图筛选参数（对应后端 ViewFilter）
 export type ViewFilter = "all" | "installed" | "upgradable";
 

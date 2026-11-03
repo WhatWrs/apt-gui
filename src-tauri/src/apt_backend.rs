@@ -12,18 +12,22 @@
 //! `apply_transaction` 本期**不提权**：以普通用户 fork `apt-get` 实际执行，
 //! 真实装/卸可能因缺 root 而失败，但流程、错误码完整。提权在 M5 引入。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
 use crate::audit::AuditStore;
-use crate::backend::{validate_pkg_names, Backend, ViewFilter};
+use crate::backend::{
+    is_valid_pkg_spec, validate_file_query_path, validate_pkg_names, Backend, ViewFilter,
+};
 use crate::history::parse_history_log;
 use crate::index::PackageIndex;
 use crate::lock::LockGuard;
 use crate::model::{
-    AuditRecord, BrokenReport, HistoryEntry, PackageDetail, PackageEntry, Page, PackageStatus,
-    SourceRefresh, Transaction, TxnOp, TxnState, WriteError,
+    AuditRecord, BrokenReport, FileOwners, FileQueryExtensions, HistoryEntry, PackageDetail,
+    PackageEntry, PackageFiles, Page, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState,
+    WriteError,
 };
 use crate::priv_proxy::{self, RunRegistry};
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
@@ -273,6 +277,67 @@ impl Backend for AptBackend {
 
     fn detect_broken(&self) -> Result<BrokenReport, String> {
         AptBackend::detect_broken(self)
+    }
+
+    fn list_package_files(&self, package: &str) -> Result<PackageFiles, String> {
+        if !is_valid_pkg_spec(package) {
+            return Err(format!("非法的包名: {package}"));
+        }
+
+        let out = run_dpkg(&["-L", "--", package])?;
+        if out.status.success() {
+            let (files, truncated) = parse_package_files(&String::from_utf8_lossy(&out.stdout));
+            return Ok(PackageFiles {
+                package: package.to_string(),
+                files,
+                truncated,
+            });
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_not_installed_stderr(&stderr) {
+            return Err(format!("包 {package} 未安装，无法列出文件。"));
+        }
+
+        // 多架构同名包：裸名无法确定实例，回退到本机架构再试一次。
+        if is_ambiguous_stderr(&stderr) && !package.contains(':') {
+            let spec = format!("{package}:{}", debian_arch());
+            let retry = run_dpkg(&["-L", "--", spec.as_str()])?;
+            if retry.status.success() {
+                let (files, truncated) =
+                    parse_package_files(&String::from_utf8_lossy(&retry.stdout));
+                return Ok(PackageFiles {
+                    package: spec,
+                    files,
+                    truncated,
+                });
+            }
+            let retry_err = String::from_utf8_lossy(&retry.stderr);
+            return Err(format!(
+                "包 {package} 有多个已安装架构实例，本机架构 {spec} 查询也失败：{}",
+                retry_err.trim()
+            ));
+        }
+
+        Err(format!("读取文件清单失败: {}", stderr.trim()))
+    }
+
+    fn find_file_owners(&self, path: &str) -> Result<FileOwners, String> {
+        validate_file_query_path(path)?;
+        let out = run_dpkg(&["-S", "--", path])?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let owners = parse_file_owners(&stdout, path);
+
+        if out.status.success() {
+            return Ok(owners);
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_no_match_stderr(&stderr) {
+            // 无匹配不是错误：返回空结果，前端展示空态。
+            return Ok(owners);
+        }
+        Err(format!("查询文件归属失败: {}", stderr.trim()))
     }
 }
 
@@ -569,6 +634,110 @@ pub fn debian_arch() -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// FR-14：文件归属查询（IF-08 / IF-09）
+// ---------------------------------------------------------------------------
+
+/// 单次返回的路径上限。当前最大已安装包约 4 万条，正常不会触发。
+const MAX_PACKAGE_FILES: usize = 100_000;
+
+/// 构造 dpkg 查询命令：数组传参、英文输出、stdin 关闭。
+fn dpkg_cmd() -> Command {
+    let mut cmd = Command::new("dpkg");
+    cmd.env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
+fn run_dpkg(args: &[&str]) -> Result<std::process::Output, String> {
+    let mut cmd = dpkg_cmd();
+    cmd.args(args);
+    cmd.output()
+        .map_err(|e| format!("无法执行 dpkg: {e}"))
+}
+
+/// 解析 `dpkg -L` 输出，只保留以 `/` 开头的登记路径。
+///
+/// config-files 包的提示（`Package 'x' does not contain any files (!)`）在
+/// stdout，但不会以 `/` 开头，自然被忽略。目录项（`/.`、`/usr`）保留。
+fn parse_package_files_with_limit(out: &str, limit: usize) -> (Vec<String>, bool) {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for line in out.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.starts_with('/') {
+            continue;
+        }
+        if files.len() >= limit {
+            truncated = true;
+            break;
+        }
+        files.push(line.to_string());
+    }
+    (files, truncated)
+}
+
+fn parse_package_files(out: &str) -> (Vec<String>, bool) {
+    parse_package_files_with_limit(out, MAX_PACKAGE_FILES)
+}
+
+/// 解析 `dpkg -S` 输出。
+///
+/// 输出形如 `pkg1, pkg2, libgl-dev:amd64: /usr/bin`：
+/// - 用 `split_once(": ")` 拆包列表与路径，路径中可能含空格或 `: `；
+/// - 左侧按 `,` 拆分，保留 `:arch`，去重排序；
+/// - diversion 行单独收集，不当作归属行。
+fn parse_file_owners(out: &str, path: &str) -> FileOwners {
+    let mut packages = BTreeSet::new();
+    let mut diversions = Vec::new();
+
+    for line in out.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("diversion by ") || line.starts_with("local diversion ") {
+            diversions.push(line.to_string());
+            continue;
+        }
+        // 防御性跳过可能混入 stdout 的 dpkg 诊断行；真实包名行形如
+        // `dpkg: /usr/bin/dpkg`，不会命中这些前缀。
+        if line.starts_with("dpkg-query: warning:")
+            || line.starts_with("dpkg-query: error:")
+            || line.starts_with("dpkg-query: no path found")
+            || line.starts_with("dpkg: warning:")
+            || line.starts_with("dpkg: error:")
+        {
+            continue;
+        }
+
+        let Some((left, _)) = line.split_once(": ") else {
+            continue;
+        };
+        for token in left.split(',') {
+            let token = token.trim();
+            if is_valid_pkg_spec(token) {
+                packages.insert(token.to_string());
+            }
+        }
+    }
+
+    FileOwners {
+        path: path.to_string(),
+        packages: packages.into_iter().collect(),
+        extensions: FileQueryExtensions { diversions },
+    }
+}
+
+fn is_no_match_stderr(stderr: &str) -> bool {
+    stderr.contains("dpkg-query: no path found matching pattern")
+}
+
+fn is_not_installed_stderr(stderr: &str) -> bool {
+    stderr.contains("is not installed")
+}
+
+fn is_ambiguous_stderr(stderr: &str) -> bool {
+    stderr.contains("ambiguous package name")
+}
+
 /// 解析 `/var/lib/dpkg/status` 文件内容为 [`BrokenReport`]（NFR-06）。
 ///
 /// 纯函数，便于单测。逐个包 `Status:` 三字段判定，仅把**安装/解包/配置到一半**
@@ -742,5 +911,165 @@ mod audit_tests {
         let backend = AptBackend::new_from_raw(vec![], vec![]);
         let r = backend.detect_broken().expect("detect_broken 不应失败");
         assert!(!r.has_broken || !r.broken.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod file_query_tests {
+    use super::*;
+
+    #[test]
+    fn parse_files_keeps_absolute_paths_only() {
+        let (files, truncated) = parse_package_files(
+            "/.\n/etc\n/usr/bin/bash\nPackage 'x' does not contain any files (!)\n",
+        );
+        assert_eq!(files, vec!["/.", "/etc", "/usr/bin/bash"]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn parse_files_marks_truncated_at_limit() {
+        let (files, truncated) = parse_package_files_with_limit("/a\n/b\n/c\n/d\n/e\n", 3);
+        assert_eq!(files, vec!["/a", "/b", "/c"]);
+        assert!(truncated);
+
+        let (files, truncated) = parse_package_files_with_limit("/a\n/b\n/c\n", 3);
+        assert_eq!(files, vec!["/a", "/b", "/c"]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn parse_owners_single_package() {
+        let owners = parse_file_owners("bash: /usr/bin/bash\n", "/usr/bin/bash");
+        assert_eq!(owners.packages, vec!["bash"]);
+        assert!(owners.extensions.diversions.is_empty());
+    }
+
+    #[test]
+    fn parse_owners_comma_separated_and_arch() {
+        let owners = parse_file_owners(
+            "pkg1, pkg2, libgl-dev:amd64: /usr/bin\n",
+            "/usr/bin",
+        );
+        assert_eq!(owners.packages, vec!["libgl-dev:amd64", "pkg1", "pkg2"]);
+    }
+
+    #[test]
+    fn parse_owners_collects_diversions() {
+        let owners = parse_file_owners(
+            "diversion by glx-diversions from: /usr/lib/libGL.so\n\
+             diversion by glx-diversions to: /usr/lib/mesa/libGL.so\n\
+             libgl1:amd64: /usr/lib/libGL.so\n",
+            "/usr/lib/libGL.so",
+        );
+        assert_eq!(owners.packages, vec!["libgl1:amd64"]);
+        assert_eq!(owners.extensions.diversions.len(), 2);
+    }
+
+    #[test]
+    fn parse_owners_handles_local_diversion() {
+        let owners = parse_file_owners(
+            "local diversion from: /a\nlocal diversion to: /b\n",
+            "/a",
+        );
+        assert!(owners.packages.is_empty());
+        assert_eq!(owners.extensions.diversions.len(), 2);
+    }
+
+    #[test]
+    fn parse_owners_path_with_colon_space() {
+        let owners = parse_file_owners("pkg: /opt/a: b\n", "/opt/a: b");
+        assert_eq!(owners.packages, vec!["pkg"]);
+    }
+
+    #[test]
+    fn parse_owners_dedupes_and_sorts() {
+        let owners = parse_file_owners("b, a, b:amd64, a:amd64: /x\n", "/x");
+        assert_eq!(owners.packages, vec!["a", "a:amd64", "b", "b:amd64"]);
+    }
+
+    #[test]
+    fn parse_owners_skips_invalid_token() {
+        let owners = parse_file_owners("bad/name, good: /x\n", "/x");
+        assert_eq!(owners.packages, vec!["good"]);
+    }
+
+    #[test]
+    fn stderr_helpers_exact_messages() {
+        let no_match = "dpkg-query: no path found matching pattern /nonexistent-xyz\n";
+        let not_installed = "dpkg-query: package 'nonexistent-xyz' is not installed\n";
+        let ambiguous = "dpkg-query: error: --listfiles needs a valid package name but \
+                         'mesa-vulkan-drivers' is not: ambiguous package name \
+                         'mesa-vulkan-drivers' with more than one installed instance\n";
+
+        assert!(is_no_match_stderr(no_match));
+        assert!(!is_not_installed_stderr(no_match));
+        assert!(!is_ambiguous_stderr(no_match));
+
+        assert!(is_not_installed_stderr(not_installed));
+        assert!(!is_no_match_stderr(not_installed));
+        assert!(!is_ambiguous_stderr(not_installed));
+
+        assert!(is_ambiguous_stderr(ambiguous));
+        assert!(!is_no_match_stderr(ambiguous));
+        assert!(!is_not_installed_stderr(ambiguous));
+    }
+
+    #[test]
+    #[ignore = "需要真实 dpkg 与 bash 包"]
+    fn real_dpkg_list_bash_files() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let result = backend.list_package_files("bash").expect("bash 应可查询");
+        assert!(result.files.iter().any(|f| f == "/usr/bin/bash"));
+        assert!(!result.truncated);
+        assert_eq!(result.package, "bash");
+    }
+
+    #[test]
+    #[ignore = "需要真实 dpkg 与 bash 包"]
+    fn real_dpkg_find_bash_owner() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let owners = backend
+            .find_file_owners("/usr/bin/bash")
+            .expect("查询不应失败");
+        assert!(owners.packages.iter().any(|p| p == "bash"));
+    }
+
+    #[test]
+    #[ignore = "需要真实 dpkg"]
+    fn real_dpkg_no_match_is_empty_ok() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let owners = backend
+            .find_file_owners("/nonexistent-apt-gui-path")
+            .expect("无匹配应返回 Ok");
+        assert!(owners.packages.is_empty());
+    }
+
+    #[test]
+    #[ignore = "需要真实 dpkg"]
+    fn real_dpkg_not_installed_is_error() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let err = backend
+            .list_package_files("nonexistent-apt-gui-package")
+            .expect_err("未安装包应返回错误");
+        assert!(err.contains("未安装"), "unexpected error: {err}");
+    }
+
+    #[test]
+    #[ignore = "需要真实 dpkg 且存在多架构同名包"]
+    fn real_dpkg_multiarch_ambiguity_fallback() {
+        let backend = AptBackend::new_from_raw(vec![], vec![]);
+        let bare = run_dpkg(&["-L", "--", "mesa-vulkan-drivers"]).expect("dpkg 应可执行");
+        if bare.status.success() {
+            return; // 环境没有多架构歧义
+        }
+        let stderr = String::from_utf8_lossy(&bare.stderr);
+        if !is_ambiguous_stderr(&stderr) {
+            return; // 包未安装或其他错误
+        }
+        let result = backend
+            .list_package_files("mesa-vulkan-drivers")
+            .expect("歧义应回退本机架构成功");
+        assert!(result.package.contains(':'));
     }
 }

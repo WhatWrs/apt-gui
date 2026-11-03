@@ -6,10 +6,12 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::apt_backend::AptBackend;
-use crate::backend::{is_valid_pkg_name, Backend, ViewFilter};
+use crate::backend::{
+    is_valid_pkg_name, is_valid_pkg_spec, validate_file_query_path, Backend, ViewFilter,
+};
 use crate::model::{
-    BrokenReport, HistoryEntry, PackageDetail, Page, PackageEntry, SourceRefresh, Transaction,
-    TxnOp, WriteError,
+    BrokenReport, FileOwners, HistoryEntry, PackageDetail, PackageEntry, PackageFiles, Page,
+    SourceRefresh, Transaction, TxnOp, WriteError,
 };
 use crate::settings::{AppSettings, SettingsStore};
 
@@ -51,6 +53,37 @@ pub fn get_package_detail(
         return Err("非法的包名".into());
     }
     state.get_package_detail(&name)
+}
+
+/// IF-08：查看已安装包登记的文件/目录清单（FR-14）。
+///
+/// `dpkg -L` 可能耗时数十毫秒到数秒，必须放到阻塞线程池，避免卡住 UI。
+#[tauri::command]
+pub async fn list_package_files(
+    state: State<'_, AptBackend>,
+    name: String,
+) -> Result<PackageFiles, String> {
+    let name = name.trim().to_string();
+    if !is_valid_pkg_spec(&name) {
+        return Err("非法的包名".into());
+    }
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.list_package_files(&name))
+        .await
+        .map_err(|e| format!("文件清单任务失败: {e}"))?
+}
+
+/// IF-09：反查某绝对路径由哪些已安装包登记（FR-14）。
+#[tauri::command]
+pub async fn find_file_owners(
+    state: State<'_, AptBackend>,
+    path: String,
+) -> Result<FileOwners, String> {
+    validate_file_query_path(&path)?;
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.find_file_owners(&path))
+        .await
+        .map_err(|e| format!("文件归属查询任务失败: {e}"))?
 }
 
 /// 生成事务唯一 id（DATA-03.txn_id）
