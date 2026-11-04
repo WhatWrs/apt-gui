@@ -8,20 +8,23 @@ const badgeVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground [a]:hover:bg-primary/80",
+        default: "bg-primary text-primary-foreground [a]:hover:bg-primary-hover",
         secondary:
           "bg-secondary text-secondary-foreground [a]:hover:bg-secondary/80",
         destructive:
-          "bg-destructive/10 text-destructive focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:focus-visible:ring-destructive/40 [a]:hover:bg-destructive/20",
+          "bg-danger-subtle text-danger-subtle-foreground focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:focus-visible:ring-destructive/40 [a]:hover:bg-danger-subtle/70",
         outline:
           "border-border text-foreground [a]:hover:bg-muted [a]:hover:text-muted-foreground",
         ghost:
           "hover:bg-muted hover:text-muted-foreground dark:hover:bg-muted/50",
         link: "text-primary underline-offset-4 hover:underline",
-        // 业务扩展：包状态（可用/已装/可升级），基于主题变量，浅色协调
+        // 业务扩展：统一走语义 token，浅底深字，文字对比度均 ≥ 4.5:1
         available: "bg-muted text-muted-foreground",
-        installed: "bg-emerald-100 text-emerald-800",
-        upgradable: "bg-amber-100 text-amber-800",
+        installed: "bg-success-subtle text-success-subtle-foreground",
+        upgradable: "bg-warning-subtle text-warning-subtle-foreground",
+        success: "bg-success-subtle text-success-subtle-foreground",
+        warning: "bg-warning-subtle text-warning-subtle-foreground",
+        info: "bg-info-subtle text-info-subtle-foreground",
       },
     },
     defaultVariants: {

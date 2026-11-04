@@ -135,72 +135,88 @@ export function LiveRunDialog({
             </DialogDescription>
           </DialogHeader>
 
-          <div
-            ref={liveRef}
-            className="h-64 overflow-y-auto rounded bg-neutral-900 p-3 font-mono text-xs leading-relaxed text-neutral-100"
-          >
-            {liveRun && liveRun.lines.length === 0 && liveRun.running ? (
-              <span className="text-neutral-400">等待授权并执行…</span>
-            ) : (
-              (liveRun?.lines ?? []).map((line, i) => (
-                <div key={i} className="whitespace-pre-wrap break-all">
-                  {line}
-                </div>
-              ))
-            )}
+          {/* 终端面板：全局唯一深色面，用 token 收敛，头部显示输出状态与行数 */}
+          <div className="overflow-hidden rounded-lg border">
+            <div className="flex items-center justify-between gap-2 bg-muted px-3 py-1.5 text-xs text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <Terminal className="h-3 w-3" aria-hidden="true" /> 执行输出
+              </span>
+              <span className="flex items-center gap-1.5">
+                {liveRun?.running && (
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 animate-pulse rounded-full bg-warning"
+                  />
+                )}
+                {liveRun?.running ? "执行中" : "已结束"} ·{" "}
+                <span className="tabular-nums">
+                  {(liveRun?.lines.length ?? 0).toLocaleString()} 行
+                </span>
+              </span>
+            </div>
+            <div
+              ref={liveRef}
+              className="h-64 overflow-y-auto bg-terminal p-3 font-mono text-xs leading-relaxed text-terminal-foreground"
+            >
+              {liveRun && liveRun.lines.length === 0 && liveRun.running ? (
+                <span className="text-terminal-foreground/60">
+                  等待授权并执行…
+                </span>
+              ) : (
+                (liveRun?.lines ?? []).map((line, i) => (
+                  <div key={i} className="whitespace-pre-wrap break-all">
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
           </div>
 
           <DialogFooter>
             {liveRun?.status === "done" && (
-              <span className="mr-auto flex items-center gap-1 text-sm text-green-700">
-                <CheckCircle2 className="h-4 w-4" /> 完成
+              <span className="mr-auto flex items-center gap-1 text-sm text-success">
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> 完成
               </span>
             )}
             {liveRun?.status === "cancelled" && (
-              <span className="mr-auto flex items-center gap-1 text-sm text-amber-700">
-                <CircleSlash className="h-4 w-4" /> 已中断
+              <span className="mr-auto flex items-center gap-1 text-sm text-warning-subtle-foreground">
+                <CircleSlash className="h-4 w-4" aria-hidden="true" /> 已中断
               </span>
             )}
             {liveRun?.status === "failed" && (
-              <span className="mr-auto flex items-center gap-1 text-sm text-red-700">
-                <XCircle className="h-4 w-4" /> 失败
+              <span className="mr-auto flex items-center gap-1 text-sm text-destructive">
+                <XCircle className="h-4 w-4" aria-hidden="true" /> 失败
               </span>
             )}
             {liveRun?.running ? (
               <>
-                {/* 确定动作：请求中断。与「关闭面板」严格区分（C6）。 */}
+                {/* 次级危险动作：请求中断。与「关闭面板」严格区分（C6）。 */}
                 <Button
-                  variant="outline"
-                  className="border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800"
+                  variant="destructive"
                   onClick={handleCancelClick}
                   disabled={cancelling || requested}
                   title="请求 apt/dpkg 中断执行"
                 >
                   {cancelling || requested ? (
                     <>
-                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       {cancelling ? "正在发送中断请求…" : "已请求中断，等待退出…"}
                     </>
                   ) : (
                     <>
-                      <OctagonX className="mr-1.5 h-3.5 w-3.5" />
+                      <OctagonX className="h-3.5 w-3.5" />
                       取消执行
                     </>
                   )}
                 </Button>
-                <Button
-                  variant="outline"
-                  onClick={onClose}
-                  title="关闭面板；操作仍在后台进行"
-                >
-                  <Square className="mr-1.5 h-3.5 w-3.5" />
+                {/* 面板关闭只是「收起」，不影响后台任务，故作为默认动作 */}
+                <Button onClick={onClose} title="关闭面板；操作仍在后台进行">
+                  <Square className="h-3.5 w-3.5" />
                   关闭面板（后台继续）
                 </Button>
               </>
             ) : (
-              <Button variant="outline" onClick={onClose}>
-                关闭
-              </Button>
+              <Button onClick={onClose}>关闭</Button>
             )}
           </DialogFooter>
         </DialogContent>
@@ -220,7 +236,7 @@ export function LiveRunDialog({
           <AlertDialogFooter>
             <AlertDialogCancel>继续执行</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-red-600 text-white hover:bg-red-700"
+              className="bg-destructive text-destructive-foreground hover:bg-destructive-hover"
               onClick={() => {
                 setConfirmOpen(false);
                 void requestCancel();

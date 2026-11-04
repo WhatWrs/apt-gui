@@ -20,6 +20,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { Segmented } from "@/components/segmented";
 import { copyToClipboard } from "@/lib/clipboard";
 import { findFileOwners, listPackageFiles } from "@/lib/api";
 import type { FileOwners, PackageFiles } from "@/types";
@@ -218,63 +219,65 @@ export function FileQueryView({
   const setInputValue = mode === "package" ? setPackageInput : setPathInput;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-col gap-3 border-b bg-card px-4 py-3">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant={mode === "package" ? "default" : "outline"}
-            onClick={() => switchMode("package")}
-          >
-            <FileSearch className="mr-1 h-4 w-4" />
-            按包查看
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={mode === "owner" ? "default" : "outline"}
-            onClick={() => switchMode("owner")}
-          >
-            <FolderSearch className="mr-1 h-4 w-4" />
-            按路径反查
-          </Button>
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      {/* 顶栏：模式（单选）+ 表单合并为一行；说明文字只在空态出现，不占常驻高度 */}
+      <div className="flex shrink-0 flex-col gap-2 border-b bg-card px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented<Mode>
+            ariaLabel="查询模式"
+            value={mode}
+            onChange={switchMode}
+            options={[
+              {
+                value: "package",
+                label: "按包查看",
+                icon: <FileSearch className="h-3.5 w-3.5" />,
+              },
+              {
+                value: "owner",
+                label: "按路径反查",
+                icon: <FolderSearch className="h-3.5 w-3.5" />,
+              },
+            ]}
+          />
+
+          <form onSubmit={submit} className="flex min-w-[16rem] flex-1 gap-2">
+            <div className="relative min-w-0 flex-1">
+              {mode === "package" ? (
+                <FileSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              ) : (
+                <FolderSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              )}
+              <Input
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                placeholder={
+                  mode === "package" ? "bash 或 libgl1:amd64" : "/usr/bin/bash"
+                }
+                aria-label={mode === "package" ? "包名" : "绝对路径"}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-9 pl-9 font-mono text-xs"
+              />
+            </div>
+            <Button type="submit" size="sm" className="h-9" disabled={isLoading}>
+              {isLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Search className="h-4 w-4" />
+              )}
+              {isLoading ? "查询中" : "查询"}
+            </Button>
+          </form>
         </div>
 
-        <form onSubmit={submit} className="flex gap-2">
-          <div className="relative min-w-0 flex-1">
-            {mode === "package" ? (
-              <FileSearch className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            ) : (
-              <FolderSearch className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            )}
-            <Input
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              placeholder={
-                mode === "package" ? "bash 或 libgl1:amd64" : "/usr/bin/bash"
-              }
-              aria-label={mode === "package" ? "包名" : "绝对路径"}
-              spellCheck={false}
-              autoComplete="off"
-              className="h-8 pl-8 font-mono text-xs"
-            />
-          </div>
-          <Button type="submit" size="sm" disabled={isLoading}>
-            {isLoading ? (
-              <Loader2 className="mr-1 h-4 w-4 animate-spin" />
-            ) : (
-              <Search className="mr-1 h-4 w-4" />
-            )}
-            {isLoading ? "查询中" : "查询"}
-          </Button>
-        </form>
-
-        <p className="text-xs text-muted-foreground">
-          {mode === "package"
-            ? "查询已安装包在 dpkg 中登记的路径（含目录）。登记路径不保证当前仍然存在。"
-            : "查询哪些已安装包登记了该绝对路径。不支持通配符，符号链接不会被解析。"}
-        </p>
+        {!isLoading && !activeError && !activeData && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {mode === "package"
+              ? "查询已安装包在 dpkg 中登记的路径（含目录）。登记路径不保证当前仍然存在。查询只读，不会触发提权。"
+              : "查询哪些已安装包登记了该绝对路径。不支持通配符，符号链接不会被解析。查询只读，不会触发提权。"}
+          </p>
+        )}
 
         {!isLoading && !activeError && activeData && (
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -284,8 +287,12 @@ export function FileQueryView({
                 <span className="font-mono text-foreground">
                   {packageState.data.package}
                 </span>{" "}
-                登记了 {packageState.data.files.length}
-                {packageState.data.truncated ? "+" : ""} 条路径
+                登记了{" "}
+                <span className="tabular-nums text-foreground">
+                  {packageState.data.files.length}
+                  {packageState.data.truncated ? "+" : ""}
+                </span>{" "}
+                条路径
                 {filter.trim() && `，匹配 ${filteredPaths.length} 条`}
               </span>
             )}
@@ -295,11 +302,15 @@ export function FileQueryView({
                 <span className="font-mono text-foreground">
                   {ownerState.data.path}
                 </span>{" "}
-                由 {ownerState.data.packages.length} 个包登记
+                由{" "}
+                <span className="tabular-nums text-foreground">
+                  {ownerState.data.packages.length}
+                </span>{" "}
+                个包登记
                 {filter.trim() && `，匹配 ${filteredPackages.length} 个`}
               </span>
             )}
-            <div className="relative ml-auto w-full sm:w-64">
+            <div className="relative ml-auto w-full sm:w-56">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={filter}
@@ -318,7 +329,7 @@ export function FileQueryView({
         {isLoading && (
           <div
             role="status"
-            className="flex items-center gap-2 p-6 text-sm text-muted-foreground"
+            className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground"
           >
             <Loader2 className="h-4 w-4 animate-spin" />
             正在查询 dpkg 登记信息…
@@ -328,15 +339,22 @@ export function FileQueryView({
         {!isLoading && activeError && (
           <div
             role="alert"
-            className="m-4 whitespace-pre-wrap rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"
+            className="mx-4 my-3 flex items-start gap-2 rounded-lg bg-danger-subtle p-3 text-sm text-danger-subtle-foreground"
           >
-            {activeError}
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="whitespace-pre-wrap">{activeError}</span>
           </div>
         )}
 
         {!isLoading && !activeError && !activeData && (
-          <div className="p-6 text-sm text-muted-foreground">
-            输入包名或绝对路径后开始查询。查询只读，不会触发提权。
+          <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center">
+            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
+              <FileSearch className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <p className="text-sm font-medium">还没有查询结果</p>
+            <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+              输入包名或绝对路径后开始查询。结果来自 dpkg 的登记信息，只读且不会触发提权。
+            </p>
           </div>
         )}
 
@@ -393,10 +411,15 @@ function renderPathList(
 ) {
   if (paths.length === 0) {
     return (
-      <div className="p-6 text-sm text-muted-foreground">
-        {noFilesAtAll
-          ? "该包没有登记任何路径（可能是仅剩配置文件的已卸载包）。"
-          : "没有匹配该过滤词的路径。"}
+      <div className="flex flex-col items-center gap-1 px-6 py-16 text-center">
+        <p className="text-sm font-medium">
+          {noFilesAtAll ? "该包没有登记任何路径" : "没有匹配的路径"}
+        </p>
+        <p className="max-w-sm text-xs text-muted-foreground">
+          {noFilesAtAll
+            ? "可能是仅剩配置文件的已卸载包。"
+            : "清空过滤词或换个关键词再试。"}
+        </p>
       </div>
     );
   }
@@ -410,7 +433,7 @@ function renderPathList(
         return (
           <div
             key={item.key}
-            className="flex items-center gap-3 border-b px-4"
+            className="flex items-center gap-3 border-b px-4 transition-colors hover:bg-muted/40"
             style={{
               position: "absolute",
               top: 0,
@@ -461,9 +484,9 @@ function OwnerResults({
   return (
     <>
       {diversions.length > 0 && (
-        <div className="m-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+        <div className="mx-4 my-3 rounded-lg bg-warning-subtle p-3 text-xs text-warning-subtle-foreground">
           <div className="flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             检测到文件重定向（diversion）
           </div>
           <p className="mt-1">
@@ -494,7 +517,7 @@ function OwnerResults({
             return (
               <div
                 key={item.key}
-                className="flex items-center gap-2 border-b px-4"
+                className="flex items-center gap-2 border-b px-4 transition-colors hover:bg-muted/40"
                 style={{
                   position: "absolute",
                   top: 0,
@@ -513,7 +536,7 @@ function OwnerResults({
                 {arch && (
                   <Badge
                     variant="outline"
-                    className="shrink-0 font-mono text-[10px]"
+                    className="shrink-0 font-mono"
                   >
                     {arch}
                   </Badge>
@@ -538,8 +561,8 @@ function OwnerResults({
 
 function TruncatedNotice() {
   return (
-    <div className="m-4 flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+    <div className="mx-4 my-3 flex items-start gap-2 rounded-lg bg-warning-subtle p-3 text-xs text-warning-subtle-foreground">
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
       <span>路径过多，仅显示前 100,000 条。</span>
     </div>
   );

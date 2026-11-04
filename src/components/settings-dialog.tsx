@@ -76,41 +76,52 @@ export function SettingsDialog({
 
         <div className="space-y-3">
           <div className="text-sm font-medium text-muted-foreground">默认视图</div>
-          <div className="flex flex-col gap-2">
-            {VIEW_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                onClick={() => setDraft(opt.value)}
-                className={cn(
-                  "flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors",
-                  draft === opt.value
-                    ? "border-blue-500 bg-blue-50"
-                    : "border-border hover:bg-muted/50"
-                )}
-              >
-                <span className="flex items-center gap-2">
-                  <span
-                    className={cn(
-                      "flex h-4 w-4 items-center justify-center rounded-full border",
-                      draft === opt.value ? "border-blue-600" : "border-muted-foreground/40"
-                    )}
-                  >
-                    {draft === opt.value && (
-                      <span className="h-2 w-2 rounded-full bg-blue-600" />
-                    )}
+          {/* 原生 radio + label：键盘方向键、读屏语义都由浏览器负责 */}
+          <div
+            role="radiogroup"
+            aria-label="默认视图"
+            className="flex flex-col gap-2"
+          >
+            {VIEW_OPTIONS.map((opt) => {
+              const checked = draft === opt.value;
+              return (
+                <label
+                  key={opt.value}
+                  className={cn(
+                    "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
+                    checked
+                      ? "border-primary bg-accent"
+                      : "border-border hover:bg-muted/60"
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="default-view"
+                    value={opt.value}
+                    checked={checked}
+                    onChange={() => setDraft(opt.value)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-medium">{opt.label}</span>
+                    <span className="block text-xs text-muted-foreground">
+                      {opt.desc}
+                    </span>
                   </span>
-                  <span className="font-medium">{opt.label}</span>
-                  <span className="text-xs text-muted-foreground">{opt.desc}</span>
-                </span>
-              </button>
-            ))}
+                </label>
+              );
+            })}
           </div>
 
-          <p className="text-xs text-muted-foreground">
+          <p className="text-xs leading-relaxed text-muted-foreground">
             偏好仅决定启动时的默认视图，不影响顶部三视图切换。隐私：本地偏好文件仅存
             UI 设置，不含任何凭据或遥测数据。
           </p>
-          {saveError && <p className="text-sm text-red-600">保存失败：{saveError}</p>}
+          {saveError && (
+            <p className="rounded-lg bg-danger-subtle p-2.5 text-sm text-danger-subtle-foreground">
+              保存失败：{saveError}
+            </p>
+          )}
         </div>
 
         <DialogFooter>

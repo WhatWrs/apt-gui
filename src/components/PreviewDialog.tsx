@@ -3,9 +3,10 @@
 // 状态由父组件持有，本组件只负责渲染 + 转发交互。不含业务逻辑。
 
 import { useState } from "react";
-import { Loader2, XCircle, Copy, Check } from "lucide-react";
+import { Loader2, XCircle, Copy, Check, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
@@ -87,17 +88,29 @@ export function PreviewDialog({
               <>即将执行</>
             )}
             <span
-              className={
-                preview && txnOpDanger.has(preview.op)
-                  ? "text-red-700"
-                  : "text-green-700"
-              }
+              className={cn(
+                "font-medium",
+                preview && (txnOpDanger.has(preview.op) || preview.highRisk)
+                  ? "text-destructive"
+                  : "text-success"
+              )}
             >
               {preview?.label ?? "操作"}
             </span>
             （此步只预演，不修改系统）
           </DialogDescription>
         </DialogHeader>
+
+        {/* 高风险操作在整个弹窗期间持续可见，不只靠按钮文案 */}
+        {preview?.highRisk && (
+          <div className="flex items-start gap-2 rounded-lg bg-warning-subtle p-3 text-sm text-warning-subtle-foreground">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              高风险操作：深度升级会为解决依赖而新增或移除软件包。
+              请先确认变更清单，再连续点击两次确认按钮执行。
+            </span>
+          </div>
+        )}
 
         {loading && (
           <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
@@ -112,10 +125,15 @@ export function PreviewDialog({
           </div>
         )}
 
-        {error && !loading && <div className="text-sm text-red-600">{error}</div>}
+        {error && !loading && (
+          <div className="flex items-start gap-2 rounded-lg bg-danger-subtle p-3 text-sm text-danger-subtle-foreground">
+            <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
 
         {txn && !loading && !error && txn.changes.length === 0 && (
-          <div className="rounded bg-muted/60 px-4 py-3 text-sm text-muted-foreground">
+          <div className="rounded-lg bg-muted px-4 py-3 text-sm text-muted-foreground">
             没有需要执行的变更——这个包可能已是最新版本，或卸载会牵连系统关键组件。
             无需确认操作。
           </div>
@@ -124,9 +142,9 @@ export function PreviewDialog({
         {txn && !loading && txn.changes.length > 0 && (
           <div className="space-y-4">
             {/* 变更清单 */}
-            <div className="max-h-64 overflow-auto rounded border">
+            <div className="max-h-64 overflow-auto rounded-lg border">
               <table className="w-full text-sm">
-                <thead className="sticky top-0 bg-muted/50 text-left text-xs text-muted-foreground">
+                <thead className="sticky top-0 bg-muted text-left text-xs text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">包</th>
                     <th className="px-3 py-2 font-medium">动作</th>
@@ -137,15 +155,15 @@ export function PreviewDialog({
                   {txn.changes.map((c, i) => (
                     <tr
                       key={i}
-                      className={cn("border-t", c.essential && "bg-red-50")}
+                      className={cn("border-t", c.essential && "bg-danger-subtle")}
                     >
                       <td className="px-3 py-2 font-mono text-xs">
-                        {c.pkg}
-                        {c.essential && (
-                          <span className="ml-2 rounded bg-red-600 px-1 py-0.5 text-[10px] font-semibold text-white">
-                            系统必需
-                          </span>
-                        )}
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <span className="break-all">{c.pkg}</span>
+                          {c.essential && (
+                            <Badge variant="destructive">系统必需</Badge>
+                          )}
+                        </span>
                       </td>
                       <td className="px-3 py-2">
                         <span
@@ -174,15 +192,15 @@ export function PreviewDialog({
             </div>
 
             {txn.has_essential_removal && (
-              <div className="rounded border border-red-300 bg-red-50 px-3 py-3 text-sm text-red-800">
+              <div className="rounded-lg bg-danger-subtle px-3 py-3 text-sm text-danger-subtle-foreground">
                 <div className="flex items-center gap-2 font-semibold">
-                  <XCircle className="h-4 w-4" />
+                  <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   此操作将卸载系统必需包（Essential），可能导致系统无法启动。
                 </div>
                 <p className="mt-1">
                   出于安全考虑，本图形界面不允许卸载系统必需包。
                   请取消此操作。如确有特殊需要，请改用命令行
-                  <code className="mx-1 rounded bg-red-100 px-1">
+                  <code className="mx-1 rounded bg-card px-1 py-0.5 font-mono text-xs">
                     sudo apt remove --allow-remove-essential
                   </code>
                   并自行承担后果。
@@ -196,7 +214,7 @@ export function PreviewDialog({
                   等效命令（可复制）
                 </div>
                 <div className="flex items-start gap-2">
-                  <code className="min-w-0 flex-1 overflow-x-auto rounded bg-muted/60 px-3 py-2 font-mono text-xs">
+                  <code className="min-w-0 flex-1 overflow-x-auto rounded-lg bg-muted px-3 py-2 font-mono text-xs">
                     {txn.equivalent_cmd}
                   </code>
                   {/* UI-R4 / US-UIR-04：一键复制完整 apt 命令行 */}
@@ -208,7 +226,7 @@ export function PreviewDialog({
                     aria-label="复制等效命令"
                   >
                     {copied ? (
-                      <Check className="h-3.5 w-3.5 text-green-700" />
+                      <Check className="h-3.5 w-3.5 text-success" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -219,12 +237,21 @@ export function PreviewDialog({
           </div>
         )}
 
-        <DialogFooter>
+        {/* 二次确认时整条 action bar 进入警示态，不只是按钮文案变化 */}
+        <DialogFooter
+          className={cn(
+            preview?.highRisk && !riskConfirmed && "bg-warning-subtle"
+          )}
+        >
           <Button variant="outline" onClick={onClose} disabled={applying}>
             取消
           </Button>
           <Button
-            variant={preview && txnOpDanger.has(preview.op) ? "destructive" : "default"}
+            variant={
+              preview && (txnOpDanger.has(preview.op) || preview.highRisk)
+                ? "destructive-solid"
+                : "default"
+            }
             onClick={onPrimaryClick}
             disabled={
               !txn ||
@@ -236,12 +263,15 @@ export function PreviewDialog({
           >
             {applying ? (
               <>
-                <Loader2 className="mr-1 h-4 w-4 animate-spin" /> 执行中…
+                <Loader2 className="h-4 w-4 animate-spin" /> 执行中…
               </>
             ) : txn?.has_essential_removal ? (
               "已阻止（系统必需包）"
             ) : preview?.highRisk && !riskConfirmed ? (
-              `再次点击确认${preview?.label ?? "操作"}`
+              <>
+                <AlertTriangle className="h-4 w-4" />
+                再次点击确认{preview?.label ?? "操作"}
+              </>
             ) : (
               `确认${preview?.label ?? "操作"}`
             )}

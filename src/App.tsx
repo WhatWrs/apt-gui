@@ -14,13 +14,17 @@ import {
   ChevronDown,
   Settings as SettingsIcon,
   ArrowUpCircle,
+  ArrowLeft,
+  AlertTriangle,
   CheckCircle2,
   Circle,
+  ExternalLink,
   FileSearch,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { Segmented } from "@/components/segmented";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -714,244 +718,296 @@ export default function App() {
   const rows = virtualizer.getVirtualItems();
 
   return (
-    <div className="flex h-screen flex-col">
-      {/* M6：顶部标签页（包管理 | 历史） */}
-      <div className="flex items-center gap-1 border-b bg-card px-4 pt-2">
-        <TabButton
-          active={activeTab === "packages"}
-          onClick={() => setActiveTab("packages")}
-          icon={<PackageIcon className="h-4 w-4" />}
-          label="包管理"
-        />
-        <TabButton
-          active={activeTab === "history"}
-          onClick={() => setActiveTab("history")}
-          icon={<History className="h-4 w-4" />}
-          label="历史"
-        />
-        <TabButton
-          active={activeTab === "files"}
-          onClick={() => setActiveTab("files")}
-          icon={<FileSearch className="h-4 w-4" />}
-          label="文件"
-        />
-      </div>
+    <div className="flex h-screen min-w-0 flex-col bg-background">
+      {/* 导航层：品牌 + 三个一级页面 + 全局设置。
+          页面标题不再重复出现在工具栏里（窗口标题已表达）。 */}
+      <header className="flex h-12 shrink-0 items-center gap-5 border-b bg-card px-4">
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <PackageIcon className="h-4 w-4" aria-hidden="true" />
+          </span>
+          {/* 品牌即文档标题：视觉上保持小号，但不丢 h1 语义 */}
+          <h1 className="text-sm font-semibold tracking-tight">APT 包管理器</h1>
+        </div>
+
+        <nav className="flex h-full items-stretch gap-1" aria-label="主导航">
+          <TabButton
+            active={activeTab === "packages"}
+            onClick={() => setActiveTab("packages")}
+            icon={<PackageIcon className="h-4 w-4" />}
+            label="包管理"
+          />
+          <TabButton
+            active={activeTab === "history"}
+            onClick={() => setActiveTab("history")}
+            icon={<History className="h-4 w-4" />}
+            label="历史"
+          />
+          <TabButton
+            active={activeTab === "files"}
+            onClick={() => setActiveTab("files")}
+            icon={<FileSearch className="h-4 w-4" />}
+            label="文件"
+          />
+        </nav>
+
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
+          onClick={() => setSettingsOpen(true)}
+          title="设置"
+        >
+          <SettingsIcon className="h-4 w-4" />
+          <span className="hidden sm:inline">设置</span>
+        </Button>
+      </header>
 
       {activeTab === "packages" && (
         <>
-      {/* 顶部工具栏 */}
-      {/* 顶栏：flex-wrap 防止窄窗口横向溢出（否则「操作/设置」被推出视口外无法点击） */}
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-card px-4 py-3">
-        <h1 className="text-lg font-semibold">APT 图形化包管理器</h1>
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <div className="relative">
-            <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={query}
-              onChange={(e) => onQueryChange(e.target.value)}
-              placeholder="搜索包名或描述…"
-              className="w-64 pl-8"
-            />
-          </div>
-          <Button
-            variant={view === "all" ? "default" : "outline"}
-            size="sm"
-            onClick={() => onViewChange("all")}
-          >
-            全部
-          </Button>
-          <Button
-            variant={view === "installed" ? "default" : "outline"}
-            size="sm"
-            onClick={() => onViewChange("installed")}
-          >
-            已安装
-          </Button>
-          <Button
-            variant={view === "upgradable" ? "default" : "outline"}
-            size="sm"
-            onClick={() => onViewChange("upgradable")}
-          >
-            可升级
-          </Button>
-          <span className="mx-1 h-5 w-px bg-border" />
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void doRefresh()}
-            disabled={refreshing}
-            title="刷新软件源索引（apt update）"
-          >
-            <RefreshCw
-              className={cn("mr-1 h-3.5 w-3.5", refreshing && "animate-spin")}
-            />
-            刷新源
-          </Button>
-          {/* UI-R3：设置入口（读操作，常驻） */}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setSettingsOpen(true)}
-            title="设置"
-          >
-            <SettingsIcon className="h-3.5 w-3.5" />
-            设置
-          </Button>
-          {/* 写操作折叠进「操作」菜单（US-UIR-01：读操作常驻、写操作折叠） */}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm">
-                操作
-                <ChevronDown className="h-3.5 w-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-64">
-              {/* 普通项：保守升级 */}
-              <DropdownMenuItem
-                onClick={() => void startSystemOp("upgrade")}
-              >
-                <Layers className="h-4 w-4 text-green-700" />
-                <span>
-                  <span className="block font-medium">全系统升级</span>
-                  <span className="block text-xs text-muted-foreground">
-                    保守升级所有可升级的包，不增删包
-                  </span>
-                </span>
-              </DropdownMenuItem>
-              {/* 高危项：深度升级（标红+图标+说明，与 upgrade 视觉隔离，仍为独立动作） */}
-              <DropdownMenuItem
-                onClick={() => void startSystemOp("dist-upgrade")}
-                className="text-red-700 focus:text-red-700 focus:bg-red-50"
-              >
-                <Wrench className="h-4 w-4" />
-                <span>
-                  <span className="block font-medium">深度升级</span>
-                  <span className="block text-xs text-muted-foreground">
-                    含解决依赖，可能增删包，需二次确认（高风险）
-                  </span>
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              {/* 高危项：清理孤立依赖（标红） */}
-              <DropdownMenuItem
-                onClick={() => void startSystemOp("autoremove")}
-                className="text-red-700 focus:text-red-700 focus:bg-red-50"
-              >
-                <Trash2 className="h-4 w-4" />
-                <span>
-                  <span className="block font-medium">清理孤立依赖</span>
-                  <span className="block text-xs text-muted-foreground">
-                    移除不再被需要的依赖包（autoremove）
-                  </span>
-                </span>
-              </DropdownMenuItem>
-              {/* 普通项：清理缓存（直接执行，无预览） */}
-              <DropdownMenuItem onClick={() => void doClean()} disabled={cleaning}>
-                <Database className="h-4 w-4 text-muted-foreground" />
-                <span>
-                  <span className="block font-medium">清理缓存</span>
-                  <span className="block text-xs text-muted-foreground">
-                    清空下载缓存（apt clean，直接执行）
-                  </span>
-                </span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+      {/* 上下文层：搜索是主角，视图切换是单选，写操作收进「操作」菜单。
+          flex-wrap 防止窄窗口把「操作」推出视口（1024 基线不许出现横向滚动）。 */}
+      <div className="flex flex-wrap items-center gap-2 border-b bg-card px-4 py-2.5">
+        <div className="relative min-w-[12rem] max-w-xl flex-1">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            placeholder="搜索包名或描述…"
+            aria-label="搜索包名或描述"
+            className="h-9 pl-9"
+          />
         </div>
-      </header>
+
+        <Segmented<ViewFilter>
+          ariaLabel="包视图"
+          value={view}
+          onChange={onViewChange}
+          options={[
+            { value: "all", label: "全部" },
+            { value: "installed", label: "已安装" },
+            { value: "upgradable", label: "可升级" },
+          ]}
+        />
+
+        <span className="mx-1 hidden h-5 w-px bg-border sm:block" />
+
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void doRefresh()}
+          disabled={refreshing}
+          title="刷新软件源索引（apt update）"
+        >
+          <RefreshCw
+            className={cn("h-3.5 w-3.5", refreshing && "animate-spin")}
+          />
+          <span className="hidden sm:inline">刷新源</span>
+        </Button>
+
+        {/* 写操作折叠进「操作」菜单（US-UIR-01：读操作常驻、写操作折叠） */}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="sm">
+              操作
+              <ChevronDown className="h-3.5 w-3.5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-64">
+            {/* 普通项：保守升级 */}
+            <DropdownMenuItem onClick={() => void startSystemOp("upgrade")}>
+              <Layers className="h-4 w-4 text-success" />
+              <span>
+                <span className="block font-medium">全系统升级</span>
+                <span className="block text-xs text-muted-foreground">
+                  保守升级所有可升级的包，不增删包
+                </span>
+              </span>
+            </DropdownMenuItem>
+            {/* 高危项：深度升级（危险色+图标+说明，与 upgrade 视觉隔离，仍为独立动作） */}
+            <DropdownMenuItem
+              onClick={() => void startSystemOp("dist-upgrade")}
+              className="text-danger-subtle-foreground focus:bg-danger-subtle focus:text-danger-subtle-foreground"
+            >
+              <Wrench className="h-4 w-4" />
+              <span>
+                <span className="block font-medium">深度升级</span>
+                <span className="block text-xs text-muted-foreground">
+                  含解决依赖，可能增删包，需二次确认（高风险）
+                </span>
+              </span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            {/* 高危项：清理孤立依赖 */}
+            <DropdownMenuItem
+              onClick={() => void startSystemOp("autoremove")}
+              className="text-danger-subtle-foreground focus:bg-danger-subtle focus:text-danger-subtle-foreground"
+            >
+              <Trash2 className="h-4 w-4" />
+              <span>
+                <span className="block font-medium">清理孤立依赖</span>
+                <span className="block text-xs text-muted-foreground">
+                  移除不再被需要的依赖包（autoremove）
+                </span>
+              </span>
+            </DropdownMenuItem>
+            {/* 普通项：清理缓存（直接执行，无预览） */}
+            <DropdownMenuItem onClick={() => void doClean()} disabled={cleaning}>
+              <Database className="h-4 w-4 text-muted-foreground" />
+              <span>
+                <span className="block font-medium">清理缓存</span>
+                <span className="block text-xs text-muted-foreground">
+                  清空下载缓存（apt clean，直接执行）
+                </span>
+              </span>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
 
       {/* M5：NFR-06 启动检测 broken 包提示 */}
       {brokenNotice && (
-        <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800">
-          <span className="font-medium">系统存在未完成的安装状态：</span>
-          {brokenNotice}
+        <div className="flex items-start gap-2 border-b border-warning-subtle bg-warning-subtle px-4 py-2 text-sm text-warning-subtle-foreground">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            <span className="font-medium">系统存在未完成的安装状态：</span>
+            {brokenNotice}
+          </span>
         </div>
       )}
 
       {/* M4：源刷新结果反馈 */}
       {refreshResult && refreshResult.length > 0 && (
-        <div className="border-b bg-muted/40 px-4 py-2 text-sm">
-          <div className="mb-1 flex items-center gap-2 text-xs font-medium text-muted-foreground">
+        <div className="border-b bg-card px-4 py-2">
+          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <RefreshCw className="h-3 w-3" /> 软件源刷新结果
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-1.5">
             {refreshResult.map((s, i) => (
-              <span
+              <Badge
                 key={i}
-                className={cn(
-                  "rounded px-2 py-0.5 text-xs",
-                  s.ok ? "bg-green-100 text-green-800" : "bg-red-100 text-red-800"
-                )}
+                variant={s.ok ? "success" : "destructive"}
                 title={s.detail}
               >
+                {s.ok ? (
+                  <CheckCircle2 aria-hidden="true" />
+                ) : (
+                  <AlertTriangle aria-hidden="true" />
+                )}
                 {s.name}
-                {s.ok ? " ✓" : " ✗"}
-              </span>
+              </Badge>
             ))}
           </div>
         </div>
       )}
       {refreshError && (
-        <div className="border-b bg-red-50 px-4 py-2 text-sm text-red-700">
-          刷新源失败：{refreshError}
+        <div className="flex items-start gap-2 border-b bg-danger-subtle px-4 py-2 text-sm text-danger-subtle-foreground">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>刷新源失败：{refreshError}</span>
         </div>
       )}
 
-      {/* 主体：左列表 + 右详情（US-UIR-06：桌面 40/60，窄屏详情折叠为全屏页） */}
-      <div className="flex min-h-0 flex-1">
+      {/* 主体：左列表 + 右详情（US-UIR-06：桌面 40/60，窄屏详情折叠为全屏页）
+          桌面端两块各自升为独立卡片：页面灰底 → 面板白底 + 1px 边框 + 极轻阴影。 */}
+      <div className="flex min-h-0 flex-1 gap-3 bg-background sm:p-3">
         {/* 左侧列表 */}
         <div
           className={cn(
-            "flex min-w-0 flex-col sm:w-2/5 sm:border-r",
+            "flex min-w-0 flex-col bg-card sm:w-2/5 sm:rounded-xl sm:border sm:shadow-sm",
             selected ? "hidden sm:flex" : "flex w-full"
           )}
         >
-          <div className="flex items-center justify-between px-4 py-2 text-sm text-muted-foreground">
+          <div className="flex h-9 shrink-0 items-center justify-between border-b px-4 text-xs text-muted-foreground">
             <span>共 {total.toLocaleString()} 个包</span>
             <button
               onClick={() => void load(query, view)}
-              className="inline-flex items-center gap-1 text-xs hover:text-foreground"
+              className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
             >
               <RefreshCw className="h-3 w-3" /> 刷新
             </button>
           </div>
-          <div ref={parentRef} className="flex-1 overflow-auto">
+
+          <div ref={parentRef} className="min-h-0 flex-1 overflow-auto">
             {loading && (
-              <div className="space-y-2 p-4">
+              <div className="divide-y">
                 {Array.from({ length: 10 }).map((_, i) => (
-                  <div key={i} className="h-11 animate-pulse rounded bg-muted" />
+                  <div key={i} className="flex h-[52px] flex-col justify-center gap-1.5 px-4">
+                    <div className="h-3.5 w-1/3 animate-pulse rounded bg-muted" />
+                    <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
+                  </div>
                 ))}
               </div>
             )}
+
             {!loading && error && (
-              <div className="p-6 text-sm text-red-600">加载失败：{error}</div>
+              <StatePanel
+                tone="danger"
+                icon={<AlertTriangle className="h-5 w-5" />}
+                title="加载失败"
+                description={error}
+                action={
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void load(query, view)}
+                  >
+                    重试
+                  </Button>
+                }
+              />
             )}
+
             {!loading && !error && packages.length === 0 && (
-              <div className="p-6 text-sm text-muted-foreground">无匹配的包</div>
+              <StatePanel
+                icon={<Search className="h-5 w-5" />}
+                title="没有匹配的包"
+                description={
+                  query.trim()
+                    ? `没有找到与“${query.trim()}”匹配的结果，换个关键词或切换视图试试。`
+                    : "当前视图下没有包，切换到「全部」或刷新软件源索引。"
+                }
+              />
             )}
-            {!loading && packages.length > 0 && (
+
+            {!loading && !error && packages.length > 0 && (
               <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
                 {rows.map((row) => {
                   const pkg = packages[row.index];
+                  const isSelected = selected?.name === pkg.name;
                   return (
                     <div
                       key={row.key}
                       onClick={() => void select(pkg)}
+                      aria-current={isSelected ? "true" : undefined}
                       className={cn(
                         "absolute left-0 top-0 flex w-full cursor-pointer items-center gap-3 border-b px-4",
-                        selected?.name === pkg.name
-                          ? "bg-accent"
-                          : "hover:bg-muted/50"
+                        isSelected ? "bg-accent" : "hover:bg-muted/60"
                       )}
                       style={{
                         height: row.size,
                         transform: `translateY(${row.start}px)`,
                       }}
                     >
+                      {/* 选中态不只靠底色：左侧主色条 + 名称加粗 */}
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "absolute inset-y-2 left-0 w-[3px] rounded-r-full",
+                          isSelected ? "bg-primary" : "bg-transparent"
+                        )}
+                      />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium">{pkg.name}</div>
+                        <div
+                          className={cn(
+                            "truncate text-sm",
+                            isSelected ? "font-semibold" : "font-medium"
+                          )}
+                        >
+                          {pkg.name}
+                        </div>
                         <div className="truncate text-xs text-muted-foreground">
                           {pkg.version}
+                          {pkg.summary ? ` · ${pkg.summary}` : ""}
                         </div>
                       </div>
                       <StatusBadge status={pkg.status} />
@@ -968,61 +1024,65 @@ export default function App() {
           className={cn(
             "min-w-0 bg-card",
             selected
-              ? "fixed inset-0 z-30 overflow-y-auto sm:static sm:z-auto sm:block sm:w-3/5"
-              : "hidden sm:block sm:w-3/5 sm:overflow-y-auto"
+              ? "fixed inset-0 z-30 overflow-y-auto sm:static sm:z-auto sm:block sm:w-3/5 sm:rounded-xl sm:border sm:shadow-sm"
+              : "hidden sm:block sm:w-3/5 sm:overflow-y-auto sm:rounded-xl sm:border sm:shadow-sm"
           )}
         >
           {!selected && (
-            <div className="flex h-full items-center justify-center text-muted-foreground">
-              从左侧选择一个包查看详情
-            </div>
+            <StatePanel
+              className="h-full"
+              icon={<PackageIcon className="h-5 w-5" />}
+              title="选择一个包查看详情"
+              description="左侧列表支持搜索与视图筛选，选中后会在这里显示版本、依赖与操作入口。"
+            />
           )}
+
           {selected && (
-            <div className="p-6">
+            <div className="p-5 sm:p-6">
               {/* 窄屏全屏详情页的返回入口（桌面无意义） */}
-              <div className="sticky top-0 z-10 -mx-6 -mt-6 mb-4 flex items-center border-b bg-card px-2 py-1 sm:hidden">
+              <div className="sticky top-0 z-10 -mx-5 -mt-5 mb-4 flex items-center border-b bg-card px-1 py-1 sm:hidden">
                 <Button
                   variant="ghost"
                   size="sm"
                   onClick={() => setSelected(null)}
                 >
-                  ← 返回列表
+                  <ArrowLeft className="h-4 w-4" /> 返回列表
                 </Button>
               </div>
-              <div className="mb-4 flex items-center gap-2">
-                <h2 className="text-xl font-semibold">{selected.name}</h2>
-                <StatusBadge status={selected.status} />
-                <div className="ml-auto flex items-center gap-2">
+
+              {/* 标题区：包名是页面上唯一的一级视觉主角 */}
+              <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
+                <div className="min-w-0 flex-1 basis-64">
+                  <h2 className="text-2xl leading-tight font-semibold tracking-tight break-words">
+                    {selected.name}
+                  </h2>
+                  <p className="mt-1.5 text-sm text-muted-foreground">
+                    {detail?.entry.summary || selected.summary || "暂无简介"}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
                   {(selected.status === "installed" ||
                     selected.status === "upgradable") && (
                     <Button
-                      size="sm"
                       variant="outline"
                       onClick={() => openFiles(selected.name)}
                     >
-                      <FileSearch className="mr-1 h-4 w-4" />
+                      <FileSearch className="h-4 w-4" />
                       文件清单
                     </Button>
                   )}
                   {selected.status === "available" && (
-                    <Button
-                      size="sm"
-                      onClick={() => void startPreview("install")}
-                    >
+                    <Button onClick={() => void startPreview("install")}>
                       安装
                     </Button>
                   )}
                   {selected.status === "upgradable" && (
-                    <Button
-                      size="sm"
-                      onClick={() => void startPreview("install")}
-                    >
+                    <Button onClick={() => void startPreview("install")}>
                       升级
                     </Button>
                   )}
                   {selected.status === "installed" && (
                     <Button
-                      size="sm"
                       variant="destructive"
                       onClick={() => void startPreview("remove")}
                     >
@@ -1032,66 +1092,109 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="mt-4 flex items-center gap-2">
+                <StatusBadge status={selected.status} />
+                <Badge variant="outline">{selected.section || "未分类"}</Badge>
+              </div>
+
               {detailLoading && (
-                <div className="space-y-3">
+                <div className="mt-6 space-y-3">
                   <div className="h-4 w-2/3 animate-pulse rounded bg-muted" />
                   <div className="h-4 w-1/2 animate-pulse rounded bg-muted" />
-                  <div className="h-20 w-full animate-pulse rounded bg-muted" />
+                  <div className="h-24 w-full animate-pulse rounded bg-muted" />
                 </div>
               )}
 
               {detail && !detailLoading && (
-                <dl className="space-y-4 text-sm">
-                  <DetailRow label="可用版本" value={detail.entry.version} />
-                  <DetailRow
-                    label="已安装版本"
-                    value={detail.entry.installed_version ?? "未安装"}
-                  />
-                  <DetailRow label="分类" value={detail.entry.section || "—"} />
-                  <DetailRow label="维护者" value={detail.maintainer ?? "—"} />
-                  {detail.homepage && (
-                    <DetailRow label="主页" value={detail.homepage} isLink />
-                  )}
-                  <div>
-                    <dt className="mb-1 font-medium text-muted-foreground">依赖</dt>
-                    <dd className="flex flex-wrap gap-1">
-                      {detail.depends.length === 0 ? (
-                        <span className="text-muted-foreground">无</span>
-                      ) : (
-                        detail.depends.map((d) => (
-                          <span
-                            key={d}
-                            className="rounded bg-muted px-2 py-0.5 text-xs"
-                          >
-                            {d}
-                          </span>
-                        ))
+                <div className="mt-6 space-y-6">
+                  <section aria-labelledby="pkg-meta">
+                    <h3
+                      id="pkg-meta"
+                      className="mb-2 text-xs font-medium text-muted-foreground"
+                    >
+                      包信息
+                    </h3>
+                    <dl className="grid grid-cols-1 gap-x-8 gap-y-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
+                      <MetaItem label="可用版本" value={detail.entry.version} mono />
+                      <MetaItem
+                        label="已安装版本"
+                        value={detail.entry.installed_version ?? "未安装"}
+                        mono
+                      />
+                      <MetaItem label="分类" value={detail.entry.section || "—"} />
+                      <MetaItem label="维护者" value={detail.maintainer ?? "—"} />
+                      {detail.homepage && (
+                        <div className="sm:col-span-2">
+                          <dt className="text-xs text-muted-foreground">主页</dt>
+                          <dd className="mt-0.5 min-w-0">
+                            <a
+                              href={detail.homepage}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex max-w-full items-center gap-1 break-all text-primary hover:underline"
+                            >
+                              <span className="truncate">{detail.homepage}</span>
+                              <ExternalLink
+                                className="h-3 w-3 shrink-0"
+                                aria-hidden="true"
+                              />
+                            </a>
+                          </dd>
+                        </div>
                       )}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="mb-1 font-medium text-muted-foreground">反向依赖</dt>
-                    <dd className="flex flex-wrap gap-1">
-                      {detail.reverse_depends.length === 0 ? (
-                        <span className="text-muted-foreground">无</span>
-                      ) : (
-                        detail.reverse_depends.slice(0, 20).map((d) => (
-                          <span
-                            key={d}
-                            className="rounded bg-muted px-2 py-0.5 text-xs"
-                          >
-                            {d}
-                          </span>
-                        ))
-                      )}
-                    </dd>
-                  </div>
-                  <DetailRow label="描述" value={detail.description ?? "—"} multiline />
-                </dl>
+                    </dl>
+                  </section>
+
+                  <section aria-labelledby="pkg-desc">
+                    <h3
+                      id="pkg-desc"
+                      className="mb-2 text-xs font-medium text-muted-foreground"
+                    >
+                      描述
+                    </h3>
+                    <p className="text-sm leading-relaxed whitespace-pre-wrap">
+                      {detail.description ?? "—"}
+                    </p>
+                  </section>
+
+                  <section aria-labelledby="pkg-depends">
+                    <h3
+                      id="pkg-depends"
+                      className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"
+                    >
+                      依赖
+                      <span className="text-muted-foreground/80">
+                        {detail.depends.length}
+                      </span>
+                    </h3>
+                    <DependencyChips items={detail.depends} />
+                  </section>
+
+                  <section aria-labelledby="pkg-rdepends">
+                    <h3
+                      id="pkg-rdepends"
+                      className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"
+                    >
+                      反向依赖
+                      <span className="text-muted-foreground/80">
+                        {detail.reverse_depends.length}
+                      </span>
+                    </h3>
+                    <DependencyChips items={detail.reverse_depends.slice(0, 20)} />
+                    {detail.reverse_depends.length > 20 && (
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        仅显示前 20 个，共 {detail.reverse_depends.length} 个反向依赖。
+                      </p>
+                    )}
+                  </section>
+                </div>
               )}
 
               {error && !detailLoading && (
-                <div className="text-sm text-red-600">{error}</div>
+                <div className="mt-4 flex items-start gap-2 rounded-lg bg-danger-subtle p-3 text-sm text-danger-subtle-foreground">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{error}</span>
+                </div>
               )}
             </div>
           )}
@@ -1101,24 +1204,28 @@ export default function App() {
       {/* UI-R5 / US-UIR-06：底部状态栏
           范围调整（2026-11-03）：连接/提权状态无后端数据源，本期不展示，
           只保留可验证的已安装数、当前视图数与索引状态，避免"装饰性绿灯"。 */}
-      <footer className="flex items-center gap-4 border-t bg-card px-4 py-1.5 text-xs text-muted-foreground">
+      <footer className="flex h-8 shrink-0 items-center gap-4 border-t bg-card px-4 text-xs text-muted-foreground">
         <span>
           已安装{" "}
-          {installedCount === null ? "—" : installedCount.toLocaleString()} 个
+          <span className="tabular-nums text-foreground">
+            {installedCount === null ? "—" : installedCount.toLocaleString()}
+          </span>{" "}
+          个
         </span>
         <span className="hidden sm:inline">
-          当前视图 {total.toLocaleString()} 个
+          当前视图{" "}
+          <span className="tabular-nums text-foreground">
+            {total.toLocaleString()}
+          </span>{" "}
+          个
         </span>
+        {/* 状态不只靠颜色：圆点只作辅助，文字必须可读 */}
         <span className="ml-auto flex items-center gap-1.5">
           <span
             aria-hidden="true"
             className={cn(
               "h-1.5 w-1.5 rounded-full",
-              loading
-                ? "bg-amber-500"
-                : error
-                  ? "bg-red-500"
-                  : "bg-emerald-600"
+              loading ? "bg-warning" : error ? "bg-destructive" : "bg-success"
             )}
           />
           {loading ? "索引加载中" : error ? "索引异常" : "索引就绪"}
@@ -1128,22 +1235,22 @@ export default function App() {
           <button
             onClick={() => setLiveRunOpen(true)}
             title="查看后台任务输出"
-            className="flex min-w-0 items-center gap-1 hover:text-foreground"
+            className="flex min-w-0 items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
           >
             <span
               aria-hidden="true"
               className={cn(
                 "h-1.5 w-1.5 shrink-0 rounded-full",
                 liveRun.running
-                  ? "bg-amber-500"
+                  ? "bg-warning"
                   : liveRun.status === "failed"
-                    ? "bg-red-500"
+                    ? "bg-destructive"
                     : liveRun.status === "cancelled"
-                      ? "bg-amber-600"
-                      : "bg-emerald-600"
+                      ? "bg-warning-subtle-foreground"
+                      : "bg-success"
               )}
             />
-            <span className="max-w-[10rem] truncate">
+            <span className="max-w-[12rem] truncate">
               {liveRun.running
                 ? `${liveRun.title}执行中…`
                 : `查看${liveRun.title}输出`}
@@ -1152,7 +1259,7 @@ export default function App() {
         )}
         <button
           onClick={() => setActiveTab("history")}
-          className="hidden items-center gap-1 hover:text-foreground sm:inline-flex"
+          className="hidden items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none sm:inline-flex"
         >
           <History className="h-3 w-3" /> 最近操作
         </button>
@@ -1163,92 +1270,134 @@ export default function App() {
 
       {/* M6：历史标签页（FR-08，纯只读） */}
       {activeTab === "history" && (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between border-b px-4 py-2">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+        <div className="flex min-h-0 flex-1 flex-col bg-background">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-card px-4 py-2.5">
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <History className="h-4 w-4" />
               <span>包管理操作历史（系统 apt 日志 + 本工具审计，只读）</span>
             </div>
             <Button
               variant="outline"
               size="sm"
+              className="ml-auto"
               onClick={() => void loadHistory()}
               disabled={historyLoading}
             >
               <RefreshCw
-                className={cn("mr-1 h-3.5 w-3.5", historyLoading && "animate-spin")}
+                className={cn("h-3.5 w-3.5", historyLoading && "animate-spin")}
               />
               刷新
             </Button>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div className="min-h-0 flex-1 overflow-auto p-3">
             {historyLoading && historyEntries === null && (
-              <div className="space-y-2 p-4">
+              <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
                 {Array.from({ length: 8 }).map((_, i) => (
-                  <div key={i} className="h-10 animate-pulse rounded bg-muted" />
+                  <div key={i} className="flex h-11 items-center gap-4 border-b px-4 last:border-b-0">
+                    <div className="h-3 w-20 animate-pulse rounded bg-muted" />
+                    <div className="h-3 w-14 animate-pulse rounded bg-muted" />
+                    <div className="h-3 w-40 animate-pulse rounded bg-muted" />
+                  </div>
                 ))}
               </div>
             )}
+
             {!historyLoading && historyError && (
-              <div className="p-6 text-sm text-red-600">加载历史失败：{historyError}</div>
-            )}
-            {!historyLoading && !historyError && (historyEntries?.length ?? 0) === 0 && (
-              <div className="p-6 text-sm text-muted-foreground">
-                暂无历史记录。
+              <div className="rounded-xl border bg-card shadow-sm">
+                <StatePanel
+                  tone="danger"
+                  icon={<AlertTriangle className="h-5 w-5" />}
+                  title="加载历史失败"
+                  description={historyError}
+                  action={
+                    <Button variant="outline" size="sm" onClick={() => void loadHistory()}>
+                      重试
+                    </Button>
+                  }
+                />
               </div>
             )}
+
+            {!historyLoading &&
+              !historyError &&
+              (historyEntries?.length ?? 0) === 0 && (
+                <div className="rounded-xl border bg-card shadow-sm">
+                  <StatePanel
+                    icon={<History className="h-5 w-5" />}
+                    title="暂无历史记录"
+                    description="系统 apt 日志与本工具审计中都没有可展示的条目。执行一次安装或卸载后再回来查看。"
+                  />
+                </div>
+              )}
+
             {historyEntries && historyEntries.length > 0 && (
-              <table className="w-full text-sm">
-                <thead className="sticky top-0 bg-muted/50 text-left text-xs text-muted-foreground">
-                  <tr>
-                    <th className="px-4 py-2 font-medium">时间</th>
-                    <th className="px-4 py-2 font-medium">操作</th>
-                    <th className="px-4 py-2 font-medium">包 / 事务</th>
-                    <th className="px-4 py-2 font-medium">版本</th>
-                    <th className="px-4 py-2 font-medium">发起者</th>
-                    <th className="px-4 py-2 font-medium">来源</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {historyEntries.map((h, i) => (
-                    <tr key={i} className="border-t">
-                      <td className="whitespace-nowrap px-4 py-2 font-mono text-xs">
-                        {h.ts}
-                      </td>
-                      <td className="px-4 py-2">
-                        <span
-                          className={cn(
-                            "rounded px-2 py-0.5 text-xs font-medium",
-                            opDanger(h.op)
-                              ? "bg-red-100 text-red-800"
-                              : "bg-green-100 text-green-800"
-                          )}
-                        >
-                          {historyOpLabel[h.op] ?? h.op}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2 font-mono text-xs">{h.pkg}</td>
-                      <td className="px-4 py-2 text-xs text-muted-foreground">
-                        {h.version || "—"}
-                      </td>
-                      <td className="px-4 py-2 text-xs">{h.actor || "—"}</td>
-                      <td className="px-4 py-2">
-                        <span
-                          className={cn(
-                            "rounded px-2 py-0.5 text-[10px]",
-                            h.source === "audit"
-                              ? "bg-blue-100 text-blue-800"
-                              : "bg-muted text-muted-foreground"
-                          )}
-                        >
-                          {historySourceLabel[h.source] ?? h.source}
-                        </span>
-                      </td>
+              <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+                <table className="w-full text-sm">
+                  <thead className="sticky top-0 z-10 bg-muted text-left text-xs text-muted-foreground">
+                    <tr>
+                      <th className="w-32 px-4 py-2 font-medium">时间</th>
+                      <th className="w-20 px-4 py-2 font-medium">操作</th>
+                      <th className="px-4 py-2 font-medium">包 / 事务</th>
+                      <th className="w-44 px-4 py-2 font-medium">版本</th>
+                      <th className="w-28 px-4 py-2 font-medium">发起者</th>
+                      <th className="w-20 px-4 py-2 font-medium">来源</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {historyEntries.map((h, i) => {
+                      const time = splitHistoryTime(h.ts);
+                      return (
+                        <tr
+                          key={i}
+                          className="border-t transition-colors hover:bg-muted/40"
+                        >
+                          <td className="px-4 py-2 align-top whitespace-nowrap">
+                            <div className="text-xs tabular-nums">{time.date}</div>
+                            {time.time && (
+                              <div className="text-xs tabular-nums text-muted-foreground">
+                                {time.time}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 align-top">
+                            <Badge variant={historyOpVariant(h.op)}>
+                              {historyOpLabel[h.op] ?? h.op}
+                            </Badge>
+                          </td>
+                          <td
+                            className="max-w-0 truncate px-4 py-2 align-top font-mono text-xs"
+                            title={h.pkg}
+                          >
+                            {h.pkg}
+                          </td>
+                          <td
+                            className="px-4 py-2 align-top text-xs text-muted-foreground"
+                            title={h.version}
+                          >
+                            <span className="line-clamp-2 break-all">
+                              {h.version || "—"}
+                            </span>
+                          </td>
+                          <td
+                            className="max-w-0 truncate px-4 py-2 align-top text-xs"
+                            title={h.actor}
+                          >
+                            {h.actor || "—"}
+                          </td>
+                          <td className="px-4 py-2 align-top">
+                            <Badge
+                              variant={h.source === "audit" ? "info" : "available"}
+                            >
+                              {historySourceLabel[h.source] ?? h.source}
+                            </Badge>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </div>
@@ -1327,7 +1476,14 @@ function opDanger(op: string): boolean {
   return op === "remove" || op === "purge" || op === "autoremove";
 }
 
-/** 顶部标签按钮（M6） */
+/** 历史动作的徽章色调：删除类=危险，安装/升级=成功，其余（update/clean/downgrade）中性 */
+function historyOpVariant(op: string): "destructive" | "success" | "available" {
+  if (opDanger(op)) return "destructive";
+  if (op === "install" || op === "upgrade") return "success";
+  return "available";
+}
+
+/** 顶部标签按钮（M6）：下划线指示器 + 主色文字，选中态不依赖背景色 */
 function TabButton({
   active,
   onClick,
@@ -1342,48 +1498,121 @@ function TabButton({
   return (
     <button
       onClick={onClick}
+      aria-current={active ? "page" : undefined}
       className={cn(
-        "flex items-center gap-1.5 rounded-t-lg border-b-2 px-3 py-2 text-sm font-medium transition-colors",
+        "relative flex items-center gap-1.5 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
         active
-          ? "border-blue-600 text-blue-700"
-          : "border-transparent text-muted-foreground hover:text-foreground"
+          ? "text-primary"
+          : "text-muted-foreground hover:text-foreground"
       )}
     >
       {icon}
       {label}
+      <span
+        aria-hidden="true"
+        className={cn(
+          "absolute inset-x-2 -bottom-px h-0.5 rounded-full",
+          active ? "bg-primary" : "bg-transparent"
+        )}
+      />
     </button>
   );
 }
 
-/** 详情行 */
-function DetailRow({
+/** 详情页元信息项：小号标签 + 正常字号值 */
+function MetaItem({
   label,
   value,
-  isLink,
-  multiline,
+  mono,
 }: {
   label: string;
   value: string;
-  isLink?: boolean;
-  multiline?: boolean;
+  mono?: boolean;
 }) {
   return (
-    <div>
-      <dt className="mb-1 font-medium text-muted-foreground">{label}</dt>
-      <dd className={multiline ? "whitespace-pre-wrap" : undefined}>
-        {isLink ? (
-          <a
-            href={value}
-            target="_blank"
-            rel="noreferrer"
-            className="text-blue-600 hover:underline"
-          >
-            {value}
-          </a>
-        ) : (
-          value
+    <div className="min-w-0">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd
+        className={cn(
+          "mt-0.5 break-words",
+          mono && "font-mono text-xs text-foreground"
         )}
+      >
+        {value}
       </dd>
     </div>
   );
+}
+
+/** 依赖/反向依赖 chip 列表 */
+function DependencyChips({ items }: { items: string[] }) {
+  if (items.length === 0) {
+    return <p className="text-sm text-muted-foreground">无</p>;
+  }
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {items.map((item) => (
+        <span
+          key={item}
+          title={item}
+          className="max-w-full truncate rounded-md bg-muted px-2 py-0.5 font-mono text-xs text-secondary-foreground"
+        >
+          {item}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** 空态 / 加载失败 / 无结果共用的提示块：图标 + 一句话 + 可选的下一步 */
+function StatePanel({
+  icon,
+  title,
+  description,
+  action,
+  tone = "neutral",
+  className,
+}: {
+  icon: ReactNode;
+  title: string;
+  description?: string;
+  action?: ReactNode;
+  tone?: "neutral" | "danger";
+  className?: string;
+}) {
+  return (
+    <div
+      role={tone === "danger" ? "alert" : "status"}
+      className={cn(
+        "flex flex-col items-center justify-center gap-2 px-6 py-12 text-center",
+        className
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "flex h-10 w-10 items-center justify-center rounded-full",
+          tone === "danger"
+            ? "bg-danger-subtle text-danger-subtle-foreground"
+            : "bg-muted text-muted-foreground"
+        )}
+      >
+        {icon}
+      </span>
+      <p className="text-sm font-medium">{title}</p>
+      {description && (
+        <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+          {description}
+        </p>
+      )}
+      {action && <div className="mt-1">{action}</div>}
+    </div>
+  );
+}
+
+/** 历史时间戳拆成日期 / 时间两行，兼容 ISO 与 history.log 的 `YYYY-MM-DD HH:MM:SS` */
+function splitHistoryTime(ts: string): { date: string; time: string } {
+  const matched = ts.trim().match(/^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})/);
+  if (matched) return { date: matched[1], time: matched[2] };
+  return { date: ts, time: "" };
 }

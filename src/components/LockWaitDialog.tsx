@@ -31,10 +31,12 @@ interface LockWaitDialogProps {
 export function LockWaitDialog({ lockWait, onClose, onRetry }: LockWaitDialogProps) {
   return (
     <Dialog open={lockWait !== null} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Lock className="h-4 w-4" />
+          <span className="mb-1 flex h-10 w-10 items-center justify-center rounded-full bg-warning-subtle text-warning-subtle-foreground">
+            <Lock className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <DialogTitle>
             {lockWait?.kind === "lockheld"
               ? "系统包管理锁被占用"
               : "另一操作正在进行"}
@@ -42,8 +44,11 @@ export function LockWaitDialog({ lockWait, onClose, onRetry }: LockWaitDialogPro
           <DialogDescription>
             {lockWait?.message}
             {lockWait?.kind === "lockheld" && lockWait.holder && (
-              <span className="mt-1 block break-all font-mono text-xs">
-                占用进程：{lockWait.holder}
+              <span
+                className="mt-2 block rounded-md bg-muted px-2 py-1 break-all font-mono text-xs text-foreground"
+                title="占用进程"
+              >
+                {lockWait.holder}
               </span>
             )}
           </DialogDescription>

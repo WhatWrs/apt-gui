@@ -133,12 +133,12 @@ export const changeActionLabel: Record<string, string> = {
   purge: "清除",
 };
 
-/// 变更动作色相（安装/升级=绿，卸载/清除=红）
+/// 变更动作色相（安装/升级=成功色，卸载/清除=危险色），走语义 token
 export const changeActionTone: Record<string, string> = {
-  install: "text-green-700",
-  upgrade: "text-green-700",
-  remove: "text-red-700",
-  purge: "text-red-700",
+  install: "text-success",
+  upgrade: "text-success",
+  remove: "text-destructive",
+  purge: "text-destructive",
 };
 
 /// 事务操作中文标签（按钮 / 弹窗标题用）
