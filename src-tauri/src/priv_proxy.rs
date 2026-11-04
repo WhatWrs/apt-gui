@@ -12,12 +12,14 @@
 //! - 无凭据可泄露：口令由 polkit agent 处理，不进本进程也不落日志（NFR-04）。
 //!
 //! # 事件流（FR-07 / MOD-AptRunner）
-//! stdout 逐行回调给调用方（命令层负责 emit `txn://output`）。
-//! 失败时 stderr 作为错误信息返回。
+//! stdout 与 stderr 都逐行回调给调用方（命令层负责 emit `txn://output`）；
+//! stderr 行带 `[stderr]` 前缀以便区分，同时归并进失败信息。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::backend::validate_pkg_names;
 
@@ -172,6 +174,89 @@ impl Drop for RunGuard {
     }
 }
 
+/// 输出来源。stdout 正常显示；stderr 加 `[stderr]` 前缀并弱化区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Src {
+    Out,
+    Err,
+}
+
+/// 把字节块切成行：`\n` 与 `\r` 都算行结束符。
+///
+/// apt/dpkg 的进度行常用 `\r` 原地刷新；只按 `\n` 切会整段憋到结束才出现。
+/// 超时（200 ms）无新数据时调用 [`LineSink::flush`] 输出残余半行。
+#[derive(Debug, Default)]
+struct LineSink {
+    pending: Vec<u8>,
+}
+
+impl LineSink {
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        src: Src,
+        on_line: &mut dyn FnMut(&str),
+        merged_error: &mut String,
+    ) {
+        for &byte in chunk {
+            if byte == b'\n' || byte == b'\r' {
+                self.emit(src, on_line, merged_error);
+            } else {
+                self.pending.push(byte);
+            }
+        }
+    }
+
+    fn flush(
+        &mut self,
+        src: Src,
+        on_line: &mut dyn FnMut(&str),
+        merged_error: &mut String,
+    ) {
+        if !self.pending.is_empty() {
+            self.emit(src, on_line, merged_error);
+        }
+    }
+
+    fn emit(&mut self, src: Src, on_line: &mut dyn FnMut(&str), merged_error: &mut String) {
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        let line = text.trim_end();
+        if line.is_empty() {
+            return;
+        }
+        match src {
+            Src::Out => on_line(line),
+            Src::Err => {
+                merged_error.push_str(line);
+                merged_error.push('\n');
+                on_line(&format!("[stderr] {line}"));
+            }
+        }
+    }
+}
+
+/// 读取一个管道，把收到的字节块原样送入 channel。
+fn spawn_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    src: Src,
+    tx: mpsc::Sender<(Src, Vec<u8>)>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send((src, buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// 经提权执行一条白名单内的 apt 操作（pkexec + helper）。
 ///
 /// `op` 必须是 [`ALLOWED_OPS`] 中的字符串；`packages` 逐项过包名白名单。
@@ -204,6 +289,10 @@ pub fn execute_privileged(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
+    // 授权等待阶段可能持续数秒（用户要输密码）。先给一行提示，
+    // 避免面板空白让人以为程序卡死。
+    on_line("[apt-gui] 正在请求管理员授权…");
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法拉起提权进程 (pkexec): {e}"))?;
@@ -224,53 +313,31 @@ pub fn execute_privileged(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
-    // 用两条线程分别读 stdout / stderr，各自把行推入单一 channel（带来源标记），
-    // 主线程统一 recv，避免管道缓冲死锁，也保证按到达顺序回调。
-    #[derive(Clone)]
-    enum Src {
-        Out,
-        Err,
-    }
-    let (tx, rx) = std::sync::mpsc::channel::<(Src, String)>();
-    let out_tx = tx.clone();
-    let out_handle = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let _ = out_tx.send((Src::Out, line.trim_end().to_string()));
-                }
-            }
-        }
-    });
-    let err_tx = tx.clone();
-    let err_handle = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let _ = err_tx.send((Src::Err, line.trim_end().to_string()));
-                }
-            }
-        }
-    });
-    drop(tx); // 主线程不再持有发送端，确保读完 stdout/stderr 后 rx 能 recv 到 Err 结束
+    // 两条线程按**字节块**读取 stdout / stderr，推入单一 channel（带来源标记）。
+    // 不在读取线程里按行切分：Read 会在数据到达时立即返回，配合 200ms 超时
+    // flush，`\r` 进度行也能及时出现；同时避免两个管道互相阻塞。
+    let (tx, rx) = mpsc::channel::<(Src, Vec<u8>)>();
+    let out_handle = spawn_reader(stdout, Src::Out, tx.clone());
+    let err_handle = spawn_reader(stderr, Src::Err, tx.clone());
+    drop(tx); // 主线程不持有发送端，读完两个管道后 rx 才会断开
 
     let mut merged_error = String::new();
-    for (src, line) in rx {
-        match src {
-            Src::Out => on_line(&line),
-            Src::Err => {
-                if !line.is_empty() {
-                    merged_error.push_str(&line);
-                    merged_error.push('\n');
-                }
+    let mut out_sink = LineSink::default();
+    let mut err_sink = LineSink::default();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok((src, chunk)) => match src {
+                Src::Out => out_sink.feed(&chunk, src, &mut on_line, &mut merged_error),
+                Src::Err => err_sink.feed(&chunk, src, &mut on_line, &mut merged_error),
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                out_sink.flush(Src::Out, &mut on_line, &mut merged_error);
+                err_sink.flush(Src::Err, &mut on_line, &mut merged_error);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                out_sink.flush(Src::Out, &mut on_line, &mut merged_error);
+                err_sink.flush(Src::Err, &mut on_line, &mut merged_error);
+                break;
             }
         }
     }
@@ -405,5 +472,67 @@ mod tests {
     fn allows_update_op() {
         // refresh_lists 走 update，需与 helper 白名单一致
         assert!(is_allowed_op("update"));
+    }
+
+    fn collect_feed(chunks: &[(Src, &[u8])]) -> (Vec<String>, String) {
+        let mut lines = Vec::new();
+        let mut merged = String::new();
+        let mut sink = LineSink::default();
+        for (src, chunk) in chunks {
+            sink.feed(chunk, *src, &mut |l| lines.push(l.to_string()), &mut merged);
+        }
+        (lines, merged)
+    }
+
+    #[test]
+    fn line_sink_splits_on_lf_and_cr() {
+        let (lines, _) = collect_feed(&[
+            (Src::Out, b"Get:1 http://x/pkg.deb\r"),
+            (Src::Out, b"20% [1 pkg 1/2]"),
+            (Src::Out, b"\r50% [1 pkg 2/2]\nUnpacking pkg (1.0) ...\n"),
+        ]);
+        assert_eq!(
+            lines,
+            vec![
+                "Get:1 http://x/pkg.deb",
+                "20% [1 pkg 1/2]",
+                "50% [1 pkg 2/2]",
+                "Unpacking pkg (1.0) ...",
+            ]
+        );
+    }
+
+    #[test]
+    fn line_sink_flushes_partial_line() {
+        let mut lines = Vec::new();
+        let mut merged = String::new();
+        let mut sink = LineSink::default();
+        sink.feed(
+            b"half a line",
+            Src::Out,
+            &mut |l| lines.push(l.to_string()),
+            &mut merged,
+        );
+        assert!(lines.is_empty(), "无行结束符前不应提前输出");
+        sink.flush(Src::Out, &mut |l| lines.push(l.to_string()), &mut merged);
+        assert_eq!(lines, vec!["half a line"]);
+    }
+
+    #[test]
+    fn line_sink_forwards_stderr_with_prefix() {
+        let (lines, merged) = collect_feed(&[(Src::Err, b"E: Could not open lock\n")]);
+        assert_eq!(lines, vec!["[stderr] E: Could not open lock"]);
+        assert_eq!(merged, "E: Could not open lock\n");
+    }
+
+    #[test]
+    fn line_sink_handles_utf8_split_across_chunks() {
+        // "中" 的 UTF-8 被切成两半后仍应完整输出（lossy 拼接）
+        let bytes = "中文输出\n".as_bytes();
+        let (lines, _) = collect_feed(&[
+            (Src::Out, &bytes[..2]),
+            (Src::Out, &bytes[2..]),
+        ]);
+        assert_eq!(lines, vec!["中文输出"]);
     }
 }

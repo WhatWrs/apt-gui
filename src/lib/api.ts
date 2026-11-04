@@ -36,6 +36,16 @@ export function getPackageDetail(name: string): Promise<PackageDetail> {
   return invoke<PackageDetail>("get_package_detail", { name });
 }
 
+/// FR-UXF-05：读取包的程序图标（data URL）；无图标返回 null
+export function getPackageIcon(name: string): Promise<string | null> {
+  return invoke<string | null>("get_package_icon", { name });
+}
+
+/// FR-UXF-01：用系统默认浏览器打开 http/https 外链
+export function openExternal(url: string): Promise<void> {
+  return invoke<void>("open_external", { url });
+}
+
 /// IF-08：查看已安装包登记的文件/目录清单（FR-14）
 export function listPackageFiles(name: string): Promise<PackageFiles> {
   return invoke<PackageFiles>("list_package_files", { name });

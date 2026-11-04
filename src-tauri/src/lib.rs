@@ -6,6 +6,7 @@ pub mod backend;
 pub mod commands;
 pub mod helper;
 pub mod history;
+pub mod icons;
 pub mod index;
 pub mod lock;
 pub mod model;
@@ -13,6 +14,7 @@ pub mod parser;
 pub mod priv_proxy;
 pub mod settings;
 pub mod txn_parser;
+pub mod volume;
 
 /// M1 冒烟用：验证 Tauri 命令链路正常
 #[tauri::command]
@@ -45,6 +47,8 @@ pub fn run() {
             greet,
             commands::search_packages,
             commands::get_package_detail,
+            commands::get_package_icon,
+            commands::open_external,
             commands::list_package_files,
             commands::find_file_owners,
             commands::resolve_changes,

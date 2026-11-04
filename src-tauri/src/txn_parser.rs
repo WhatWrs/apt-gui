@@ -14,7 +14,8 @@
 //!   或释放：`After this operation, 1,234 kB of disk space will be freed.`
 //!
 //! # 健壮性（对应 TR-05）
-//! 体积行缺失时降级为 0，不影响变更集解析；未知行跳过不告警。
+//! 体积行缺失时值为 0，但 `download_known` / `disk_known` 标记为 false，
+//! 调用方据此改用估算值或显示"未知"，**不得把 0 当事实**。未知行跳过不告警。
 
 use crate::model::{Change, SourceRefresh, TxnOp};
 
@@ -27,6 +28,11 @@ pub struct DryRunResult {
     pub download_bytes: u64,
     /// 磁盘净变化（字节；正=占用更多，负=释放）
     pub net_disk_delta: i64,
+    /// apt 输出里是否真的出现了 `Need to get` 行。
+    /// 为 false 时 0 不代表"无需下载"，调用方应改用估算值。
+    pub download_known: bool,
+    /// apt 输出里是否真的出现了 `After this operation` 行。
+    pub disk_known: bool,
 }
 
 /// 解析一行 `Need to get ...` → 字节数
@@ -181,6 +187,8 @@ pub fn parse_dry_run(output: &str) -> DryRunResult {
     let mut changes = Vec::new();
     let mut download_bytes = 0u64;
     let mut net_disk_delta = 0i64;
+    let mut download_known = false;
+    let mut disk_known = false;
 
     for line in output.lines() {
         let trimmed = line.trim();
@@ -188,8 +196,10 @@ pub fn parse_dry_run(output: &str) -> DryRunResult {
             changes.push(c);
         } else if let Some(b) = parse_need_to_get(line) {
             download_bytes = b;
+            download_known = true;
         } else if let Some(d) = parse_after_operation(line) {
             net_disk_delta = d;
+            disk_known = true;
         } else if trimmed.starts_with("Purg ") {
             // parse_change_line 已覆盖 Purg，此处防御
         }
@@ -209,6 +219,8 @@ pub fn parse_dry_run(output: &str) -> DryRunResult {
         changes,
         download_bytes,
         net_disk_delta,
+        download_known,
+        disk_known,
     }
 }
 

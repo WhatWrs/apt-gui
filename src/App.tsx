@@ -17,7 +17,7 @@ import {
   Database,
   Layers,
   History,
-  Package as PackageIcon,
+  Package as PackageGlyph,
   ChevronDown,
   Settings as SettingsIcon,
   ArrowUpCircle,
@@ -41,10 +41,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
+import { formatBytes } from "@/lib/format";
+import { invalidatePackageIcon } from "@/lib/packageIcons";
 import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
 import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
 import { LockWaitDialog, type LockWaitState } from "@/components/LockWaitDialog";
 import { SettingsDialog } from "@/components/settings-dialog";
+import { PackageIcon } from "@/components/PackageIcon";
 import {
   FileQueryView,
   type FileQueryRequest,
@@ -56,6 +59,7 @@ import {
   getHistory,
   getPackageDetail,
   getSettings,
+  openExternal,
   parseWriteError,
   refreshLists,
   resolveChanges,
@@ -142,6 +146,11 @@ export default function App() {
   const [selected, setSelected] = useState<PackageEntry | null>(null);
   const [detail, setDetail] = useState<PackageDetailT | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  /** 当前选中包名，供异步详情回写判重（防止旧请求覆盖新选中） */
+  const selectedNameRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedNameRef.current = selected?.name ?? null;
+  }, [selected]);
   /** 键盘活动项（与 selected 分离）：移动只改这里，Enter 才请求详情 */
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -261,7 +270,12 @@ export default function App() {
       });
       if (cancelled) u();
       else unlisten = u;
-    })();
+    })().catch((e) => {
+      if (cancelled) return;
+      // 监听注册失败（例如 Tauri capability 未放行 core:event:listen）时，
+      // 实时面板会一直空白；必须显式报错，不能让用户以为 apt 没输出。
+      toast.error("实时日志监听注册失败", { description: String(e) });
+    });
     return () => {
       cancelled = true;
       unlisten?.();
@@ -297,6 +311,19 @@ export default function App() {
     } catch {
       // 取不到时状态栏显示「—」，不阻塞主流程
       setInstalledCount(null);
+    }
+  }, []);
+
+  // Bug 3：写操作后索引已重载，但 selected/detail 是旧快照。
+  // 这里按包名重取详情并回写；若用户已切走则丢弃结果，避免串包。
+  const syncSelectedDetail = useCallback(async (name: string) => {
+    try {
+      const fresh = await getPackageDetail(name);
+      if (selectedNameRef.current !== name) return;
+      setDetail(fresh);
+      setSelected(fresh.entry);
+    } catch {
+      // 列表刷新已经反映结果；详情同步失败不覆盖主流程
     }
   }, []);
 
@@ -414,16 +441,19 @@ export default function App() {
 
   // 选中某包 → 拉详情
   const select = async (entry: PackageEntry) => {
+    selectedNameRef.current = entry.name;
     setSelected(entry);
     setDetailLoading(true);
     setDetail(null);
     try {
-      setDetail(await getPackageDetail(entry.name));
+      const fresh = await getPackageDetail(entry.name);
+      // 快速切换选中时，丢弃过期响应，避免详情串包
+      if (selectedNameRef.current === entry.name) setDetail(fresh);
     } catch (e) {
-      setDetail(null);
+      if (selectedNameRef.current === entry.name) setDetail(null);
       setError(String(e));
     } finally {
-      setDetailLoading(false);
+      if (selectedNameRef.current === entry.name) setDetailLoading(false);
     }
   };
 
@@ -507,6 +537,7 @@ export default function App() {
       // 源刷新后候选版本可能变化，重载列表
       void load(query, view, false);
       void refreshInstalledCount();
+      if (selected) void syncSelectedDetail(selected.name);
     } catch (e) {
       // US-UIR-05b：用户中断不是失败——走中断后的状态检查流程
       const werr = parseWriteError(e);
@@ -563,6 +594,8 @@ export default function App() {
       changes: [],
       download_bytes: 0,
       net_disk_delta: 0,
+      download_known: true,
+      disk_known: true,
       equivalent_cmd: "apt-get clean",
       has_essential_removal: false,
       state: "pending",
@@ -663,6 +696,12 @@ export default function App() {
         if (done.state === "done") {
           toast.success(`${label}操作已完成。`, viewOutput);
           void refreshInstalledCount();
+          // 安装/卸载会改变 .desktop 可用性：作废相关包的图标缓存
+          const affected = new Set([
+            ...txn.packages,
+            ...done.changes.map((c) => c.pkg),
+          ]);
+          for (const name of affected) invalidatePackageIcon(name);
         } else {
           toast.error(`操作返回状态：${done.state}。`, viewOutput);
         }
@@ -682,6 +721,8 @@ export default function App() {
         setPreview(null);
         // 刷新列表状态（安装/卸载/升级后 status 变化）
         void load(query, view, false);
+        // 索引已重载：同步当前选中包的详情与状态，避免详情页停留在旧快照
+        if (selected) void syncSelectedDetail(selected.name);
       } catch (e) {
         // US-UIR-05b：用户中断 → 中断态 + 一致性检查（包操作尤其重要）
         const werr = parseWriteError(e);
@@ -779,7 +820,7 @@ export default function App() {
       <header className="flex h-12 shrink-0 items-center gap-5 border-b bg-card px-4">
         <div className="flex shrink-0 items-center gap-2">
           <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <PackageIcon className="h-4 w-4" aria-hidden="true" />
+            <PackageGlyph className="h-4 w-4" aria-hidden="true" />
           </span>
           {/* 品牌即文档标题：视觉上保持小号，但不丢 h1 语义 */}
           <h1 className="text-sm font-semibold tracking-tight">APT 包管理器</h1>
@@ -789,7 +830,7 @@ export default function App() {
           <TabButton
             active={activeTab === "packages"}
             onClick={() => setActiveTab("packages")}
-            icon={<PackageIcon className="h-4 w-4" />}
+            icon={<PackageGlyph className="h-4 w-4" />}
             label="包管理"
           />
           <TabButton
@@ -1072,6 +1113,11 @@ export default function App() {
                           isSelected ? "bg-primary" : "bg-transparent"
                         )}
                       />
+                      <PackageIcon
+                        name={pkg.name}
+                        size={20}
+                        installed={pkg.status !== "available"}
+                      />
                       <div className="min-w-0 flex-1">
                         <div
                           className={cn(
@@ -1107,7 +1153,7 @@ export default function App() {
           {!selected && (
             <StatePanel
               className="h-full"
-              icon={<PackageIcon className="h-5 w-5" />}
+              icon={<PackageGlyph className="h-5 w-5" />}
               title="选择一个包查看详情"
               description="左侧列表支持搜索与视图筛选，选中后会在这里显示版本、依赖与操作入口。"
             />
@@ -1128,13 +1174,21 @@ export default function App() {
 
               {/* 标题区：包名是页面上唯一的一级视觉主角 */}
               <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
-                <div className="min-w-0 flex-1 basis-64">
-                  <h2 className="text-2xl leading-tight font-semibold tracking-tight break-words">
-                    {selected.name}
-                  </h2>
-                  <p className="mt-1.5 text-sm text-muted-foreground">
-                    {detail?.entry.summary || selected.summary || "暂无简介"}
-                  </p>
+                <div className="flex min-w-0 flex-1 basis-64 items-start gap-3">
+                  <PackageIcon
+                    name={selected.name}
+                    size={32}
+                    installed={selected.status !== "available"}
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0">
+                    <h2 className="text-2xl leading-tight font-semibold tracking-tight break-words">
+                      {selected.name}
+                    </h2>
+                    <p className="mt-1.5 text-sm text-muted-foreground">
+                      {detail?.entry.summary || selected.summary || "暂无简介"}
+                    </p>
+                  </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   {(selected.status === "installed" ||
@@ -1197,6 +1251,14 @@ export default function App() {
                         value={detail.entry.installed_version ?? "未安装"}
                         mono
                       />
+                      <MetaItem
+                        label="安装后大小（估）"
+                        value={
+                          detail.entry.size > 0
+                            ? `约 ${formatBytes(detail.entry.size * 1024)}`
+                            : "—"
+                        }
+                      />
                       <MetaItem label="分类" value={detail.entry.section || "—"} />
                       <MetaItem label="维护者" value={detail.maintainer ?? "—"} />
                       {detail.homepage && (
@@ -1205,9 +1267,15 @@ export default function App() {
                           <dd className="mt-0.5 min-w-0">
                             <a
                               href={detail.homepage}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex max-w-full items-center gap-1 break-all text-primary hover:underline"
+                              onClick={(e) => {
+                                // WebKitGTK 不处理 target=_blank，统一交给后端 xdg-open
+                                e.preventDefault();
+                                void openExternal(detail.homepage!).catch(
+                                  (err) =>
+                                    toast.error(`无法打开链接：${String(err)}`)
+                                );
+                              }}
+                              className="inline-flex max-w-full cursor-pointer items-center gap-1 break-all text-primary hover:underline"
                             >
                               <span className="truncate">{detail.homepage}</span>
                               <ExternalLink

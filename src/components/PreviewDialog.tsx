@@ -181,15 +181,27 @@ export function PreviewDialog({
               </table>
             </div>
 
-            {/* 体积信息 */}
-            <div className="flex gap-4 text-xs text-muted-foreground">
+            {/* 体积信息：未知值必须显式标注，不得把 0 当成事实 */}
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
               <span>
-                下载：
-                {txn.download_bytes > 0 ? formatBytes(txn.download_bytes) : "—"}
+                预计下载：
+                {txn.download_known
+                  ? txn.download_bytes > 0
+                    ? formatBytes(txn.download_bytes)
+                    : "无需下载"
+                  : "未知"}
               </span>
-              <span>磁盘：{formatDelta(txn.net_disk_delta)}</span>
+              <span>
+                预计磁盘变化：
+                {txn.disk_known ? formatDelta(txn.net_disk_delta) : "未知"}
+              </span>
               <span>共 {txn.changes.length} 项变更</span>
             </div>
+            {txn.changes.length > 0 && (
+              <p className="text-[11px] text-muted-foreground/80">
+                大小为估算值，未扣除本地缓存；实际以下载与安装过程为准。
+              </p>
+            )}
 
             {txn.has_essential_removal && (
               <div className="rounded-lg bg-danger-subtle px-3 py-3 text-sm text-danger-subtle-foreground">

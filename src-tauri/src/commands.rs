@@ -3,6 +3,8 @@
 //! 只做：参数校验、调用 Backend、序列化返回。
 //! 不含任何 apt 细节（apt 细节在 AptBackend）。
 
+use std::process::{Command, Stdio};
+
 use tauri::{AppHandle, Emitter, State};
 
 use crate::apt_backend::AptBackend;
@@ -53,6 +55,99 @@ pub fn get_package_detail(
         return Err("非法的包名".into());
     }
     state.get_package_detail(&name)
+}
+
+/// FR-UXF-05：读取包的程序图标（data URL）。
+///
+/// 未安装 / 无 `.desktop` / 图标不可解析时返回 `Ok(None)`，由前端回退通用图标。
+/// 解析涉及文件系统扫描，放阻塞线程池。
+#[tauri::command]
+pub async fn get_package_icon(
+    state: State<'_, AptBackend>,
+    name: String,
+) -> Result<Option<String>, String> {
+    let name = name.trim().to_string();
+    if !is_valid_pkg_name(&name) {
+        return Err("非法的包名".into());
+    }
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.package_icon(&name))
+        .await
+        .map_err(|e| format!("图标查询任务失败: {e}"))?
+}
+
+/// 外链长度上限。Homepage 字段来自 apt 元数据，不可信。
+const MAX_URL_LEN: usize = 2048;
+
+/// 校验外部链接（FR-UXF-01 / AC-UXF-01-02）。
+///
+/// 只允许 http/https；拒绝控制字符、`-` 开头（防参数注入）与超长串。
+/// 该值只作为 `xdg-open` 的单个 argv 传递，绝不经过 shell。
+pub(crate) fn validate_external_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("链接为空".into());
+    }
+    if url.len() > MAX_URL_LEN {
+        return Err("链接过长".into());
+    }
+    if url.starts_with('-') {
+        return Err("非法链接".into());
+    }
+    if url.chars().any(char::is_control) {
+        return Err("链接包含非法字符".into());
+    }
+
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return Err("仅支持 http/https 链接".into());
+    };
+    // 主机名不能为空，也不能直接以 `/` 开头（`http:///etc/passwd`）
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err("链接缺少主机名".into());
+    }
+    Ok(())
+}
+
+/// FR-UXF-01：用系统默认浏览器打开外链。
+///
+/// 失败（无 `xdg-open`、参数非法）必须返回错误，前端提示用户，不静默失败。
+#[tauri::command]
+pub async fn open_external(url: String) -> Result<(), String> {
+    validate_external_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut child = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器（xdg-open）：{e}"))?;
+
+        // xdg-open 的成功只代表"已交给浏览器"。给它一个很短的窗口捕获
+        // "没有可用浏览器"这类快速失败；仍在运行则移交给回收线程。
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => Ok(()),
+            Ok(Some(status)) => Err(format!(
+                "系统浏览器未能打开链接（xdg-open 退出码 {}）",
+                status.code().unwrap_or(-1)
+            )),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(())
+            }
+            Err(e) => Err(format!("等待浏览器进程失败：{e}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("外链打开任务失败: {e}"))?
 }
 
 /// IF-08：查看已安装包登记的文件/目录清单（FR-14）。
@@ -356,6 +451,35 @@ mod tests {
         assert!(!needs_packages(TxnOp::DistUpgrade));
         assert!(!needs_packages(TxnOp::AutoRemove));
         assert!(!needs_packages(TxnOp::Clean));
+    }
+
+    #[test]
+    fn external_url_accepts_http_and_https() {
+        assert!(validate_external_url("https://github.com/mtoyoda/sl").is_ok());
+        assert!(validate_external_url("http://example.org/a?b=1#c").is_ok());
+        assert!(validate_external_url("  https://example.org  ").is_ok());
+    }
+
+    #[test]
+    fn external_url_rejects_dangerous_inputs() {
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "-flag",
+            "http:///etc/passwd",
+            "https://",
+            "https://example.org/\nrm -rf /",
+            "ftp://example.org",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "应拒绝非法链接: {bad:?}"
+            );
+        }
+        let long = format!("https://example.org/{}", "a".repeat(MAX_URL_LEN));
+        assert!(validate_external_url(&long).is_err());
     }
 
     #[test]

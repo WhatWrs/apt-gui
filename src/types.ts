@@ -105,6 +105,10 @@ export interface Transaction {
   changes: Change[];
   download_bytes: number;
   net_disk_delta: number;
+  /** download_bytes 是否可信；false 时 UI 必须显示"未知" */
+  download_known: boolean;
+  /** net_disk_delta 是否可信 */
+  disk_known: boolean;
   equivalent_cmd: string | null;
   /** 变更集是否包含卸载 Essential 包（GUI 拒绝执行） */
   has_essential_removal: boolean;

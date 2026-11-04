@@ -224,6 +224,10 @@ pub struct Transaction {
     pub download_bytes: u64,
     /// 磁盘净变化（正=占更多，负=释放，字节）
     pub net_disk_delta: i64,
+    /// `download_bytes` 是否可信。false 时 UI 必须显示"未知"，不得把 0 当事实。
+    pub download_known: bool,
+    /// `net_disk_delta` 是否可信。
+    pub disk_known: bool,
     /// 等效命令（FR-12 同源展示用，M3 可空）
     pub equivalent_cmd: Option<String>,
     /// 变更集是否包含卸载 Essential 包（系统必需包）。为 true 时前端必须

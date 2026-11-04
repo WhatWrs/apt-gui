@@ -15,13 +15,14 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::audit::AuditStore;
 use crate::backend::{
     is_valid_pkg_spec, validate_file_query_path, validate_pkg_names, Backend, ViewFilter,
 };
 use crate::history::parse_history_log;
+use crate::icons;
 use crate::index::PackageIndex;
 use crate::lock::LockGuard;
 use crate::model::{
@@ -31,11 +32,13 @@ use crate::model::{
 };
 use crate::priv_proxy::{self, RunRegistry};
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
+use crate::volume;
 
-/// apt 后端，持有一个只读索引
+/// apt 后端，持有可重载的索引
 #[derive(Clone)]
 pub struct AptBackend {
-    index: Arc<PackageIndex>,
+    /// 索引本体不可变；写操作成功后**整体替换** `Arc`，读路径只持极短读锁。
+    index: Arc<RwLock<Arc<PackageIndex>>>,
     /// 应用层全局事务锁（M6-1），覆盖 apply/refresh/clean 的执行段
     lock: LockGuard,
     /// 自建运行审计（M6-3），持久化到应用数据目录
@@ -56,11 +59,43 @@ impl AptBackend {
             debian_arch(),
         )?;
         Ok(Self {
-            index: Arc::new(index),
+            index: Arc::new(RwLock::new(Arc::new(index))),
             lock: LockGuard::default(),
             audit: AuditStore::new(data_dir),
             runs: RunRegistry::default(),
         })
+    }
+
+    /// 取当前索引快照（读锁只持有到 clone 完成）。
+    fn snapshot(&self) -> Arc<PackageIndex> {
+        self.index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 写操作后重建索引。失败保留旧索引并向前端输出警告，**不得清空列表**。
+    fn reload_index(&self, on_output: &mut dyn FnMut(&str)) {
+        match PackageIndex::from_fs(
+            "/var/lib/dpkg/status",
+            "/var/lib/apt/lists",
+            debian_arch(),
+        ) {
+            Ok(fresh) => {
+                let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Arc::new(fresh);
+            }
+            Err(e) => on_output(&format!("[警告] 包索引重载失败，仍使用旧索引：{e}")),
+        }
+    }
+
+    /// 解析包的程序图标（FR-UXF-05）。
+    ///
+    /// 后端**不缓存 data URL**：前端 `packageIcons.ts` 已按包名去重缓存，
+    /// 这里再存一份只会让同一张大 base64 字符串在内存里出现两次。
+    /// 安装/卸载后前端会主动作废对应包名，下次调用自然读到新文件。
+    pub fn package_icon(&self, name: &str) -> Result<Option<String>, String> {
+        Ok(icons::package_icon(name, debian_arch()))
     }
 
     /// 从合成数据构建（供测试）
@@ -72,7 +107,7 @@ impl AptBackend {
         let dir = std::env::temp_dir().join(format!("aptgui-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         Self {
-            index: Arc::new(PackageIndex::from_raw(status, lists)),
+            index: Arc::new(RwLock::new(Arc::new(PackageIndex::from_raw(status, lists)))),
             lock: LockGuard::default(),
             audit: AuditStore::new(dir),
             runs: RunRegistry::default(),
@@ -124,17 +159,17 @@ impl Backend for AptBackend {
         offset: usize,
         limit: usize,
     ) -> Result<Page<PackageEntry>, String> {
-        Ok(self.index.search(query, filter, offset, limit))
+        Ok(self.snapshot().search(query, filter, offset, limit))
     }
 
     fn get_package_detail(&self, name: &str) -> Result<PackageDetail, String> {
-        self.index
+        self.snapshot()
             .detail(name)
             .ok_or_else(|| format!("未找到包: {name}"))
     }
 
     fn package_status(&self, name: &str) -> PackageStatus {
-        self.index
+        self.snapshot()
             .detail(name)
             .map(|d| d.entry.status)
             .unwrap_or(PackageStatus::Available)
@@ -150,7 +185,30 @@ impl Backend for AptBackend {
             return Err("clean 不参与变更预览，请直接执行".into());
         }
         let out = self.run_dry_run(op, packages)?;
-        let parsed = parse_dry_run(&out);
+        let mut parsed = parse_dry_run(&out);
+
+        // apt 3.0.3 的 -s 不输出体积行，此时用 apt-cache / dpkg-query 估算。
+        // 任一数据缺失则保持"未知"，不伪造 0。
+        let mut download_known = parsed.download_known;
+        let mut disk_known = parsed.disk_known;
+        if parsed.changes.is_empty() {
+            download_known = true;
+            disk_known = true;
+        } else if !download_known || !disk_known {
+            let est = volume::estimate(&parsed.changes);
+            if !download_known {
+                if let Some(v) = est.download_bytes {
+                    parsed.download_bytes = v;
+                    download_known = true;
+                }
+            }
+            if !disk_known {
+                if let Some(v) = est.net_disk_delta {
+                    parsed.net_disk_delta = v;
+                    disk_known = true;
+                }
+            }
+        }
 
         let txn_id = crate::commands::new_txn_id();
         Ok(Transaction {
@@ -161,6 +219,8 @@ impl Backend for AptBackend {
             changes: parsed.changes,
             download_bytes: parsed.download_bytes,
             net_disk_delta: parsed.net_disk_delta,
+            download_known,
+            disk_known,
             equivalent_cmd: Some(equivalent_command(op, packages)),
             state: TxnState::Pending,
         })
@@ -244,6 +304,10 @@ impl Backend for AptBackend {
             },
             outcome.as_ref().err().cloned(),
         );
+        // 索引重建放在释放全局写锁之后（避免持锁做磁盘 IO）。
+        // update 即使中断/失败也可能已写入部分 lists，重载反映真实状态。
+        drop(_guard);
+        self.reload_index(on_output);
         if cancelled {
             // 中断后仍把已收集的行返回给调用方解析？不——中断意味着结果是残缺的，
             // 展示"部分源成功"会误导用户以为刷新完成，交给前端走中断流程。
@@ -431,7 +495,8 @@ impl AptBackend {
         // ② 取全局锁（不排队，忙即 Busy）
         let _guard = self.acquire_write_lock()?;
         // ③ 提权执行（实时输出透传；run_id 绑定本次执行的取消通道）
-        let outcome = priv_proxy::execute_privileged(&self.runs, run_id, op, packages, on_output);
+        let outcome =
+            priv_proxy::execute_privileged(&self.runs, run_id, op, packages, &mut *on_output);
         let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
         // ④ 落审计（成败、中断均落）
         self.audit(
@@ -447,7 +512,9 @@ impl AptBackend {
             },
             outcome.as_ref().err().cloned(),
         );
-        // ⑤ 返回（guard 在此释放）
+        // ⑤ 释放全局锁后再重建索引（可能已部分落盘，中断/失败也要同步）
+        drop(_guard);
+        self.reload_index(on_output);
         if cancelled {
             return Err(WriteError::Cancelled {
                 message: "已按请求中断执行。系统可能处于中间状态，请检查受损包。".into(),

@@ -164,7 +164,14 @@ export function LiveRunDialog({
                 </span>
               ) : (
                 (liveRun?.lines ?? []).map((line, i) => (
-                  <div key={i} className="whitespace-pre-wrap break-all">
+                  <div
+                    key={i}
+                    className={
+                      line.startsWith("[stderr]")
+                        ? "whitespace-pre-wrap break-all text-terminal-foreground/60"
+                        : "whitespace-pre-wrap break-all"
+                    }
+                  >
                     {line}
                   </div>
                 ))
