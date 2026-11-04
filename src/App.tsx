@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
@@ -135,6 +142,8 @@ export default function App() {
   const [selected, setSelected] = useState<PackageEntry | null>(null);
   const [detail, setDetail] = useState<PackageDetailT | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  /** 键盘活动项（与 selected 分离）：移动只改这里，Enter 才请求详情 */
+  const [activeIndex, setActiveIndex] = useState(0);
 
   // M3：事务预览与执行
   const [preview, setPreview] = useState<PreviewState | null>(null);
@@ -717,6 +726,52 @@ export default function App() {
 
   const rows = virtualizer.getVirtualItems();
 
+  const listReady = !loading && !error && packages.length > 0;
+
+  // 结果集变化后重置活动项，避免索引越界或指向旧结果
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [packages]);
+
+  /** 列表键盘导航：方向键只移动活动项，Enter / Space 才打开详情（避免每次按键都 invoke）。 */
+  const onListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!listReady) return;
+    const last = packages.length - 1;
+    let next: number;
+    switch (e.key) {
+      case "ArrowDown":
+        next = Math.min(activeIndex + 1, last);
+        break;
+      case "ArrowUp":
+        next = Math.max(activeIndex - 1, 0);
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = last;
+        break;
+      case "PageDown":
+        next = Math.min(activeIndex + 10, last);
+        break;
+      case "PageUp":
+        next = Math.max(activeIndex - 10, 0);
+        break;
+      case "Enter":
+      case " ": {
+        e.preventDefault();
+        const pkg = packages[activeIndex];
+        if (pkg) void select(pkg);
+        return;
+      }
+      default:
+        return;
+    }
+    e.preventDefault();
+    setActiveIndex(next);
+    virtualizer.scrollToIndex(next, { align: "auto" });
+  };
+
   return (
     <div className="flex h-screen min-w-0 flex-col bg-background">
       {/* 导航层：品牌 + 三个一级页面 + 全局设置。
@@ -927,7 +982,17 @@ export default function App() {
             </button>
           </div>
 
-          <div ref={parentRef} className="min-h-0 flex-1 overflow-auto">
+          <div
+            ref={parentRef}
+            role={listReady ? "listbox" : undefined}
+            aria-label={listReady ? "软件包列表" : undefined}
+            aria-activedescendant={
+              listReady ? `pkg-option-${activeIndex}` : undefined
+            }
+            tabIndex={listReady ? 0 : -1}
+            onKeyDown={onListKeyDown}
+            className="group min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-inset"
+          >
             {loading && (
               <div className="divide-y">
                 {Array.from({ length: 10 }).map((_, i) => (
@@ -977,11 +1042,22 @@ export default function App() {
                   return (
                     <div
                       key={row.key}
-                      onClick={() => void select(pkg)}
-                      aria-current={isSelected ? "true" : undefined}
+                      id={`pkg-option-${row.index}`}
+                      role="option"
+                      aria-selected={isSelected}
+                      aria-posinset={row.index + 1}
+                      aria-setsize={packages.length}
+                      onClick={() => {
+                        setActiveIndex(row.index);
+                        // 鼠标点选后把焦点交还容器，后续可直接用方向键继续
+                        parentRef.current?.focus({ preventScroll: true });
+                        void select(pkg);
+                      }}
                       className={cn(
                         "absolute left-0 top-0 flex w-full cursor-pointer items-center gap-3 border-b px-4",
-                        isSelected ? "bg-accent" : "hover:bg-muted/60"
+                        isSelected ? "bg-accent" : "hover:bg-muted/60",
+                        activeIndex === row.index &&
+                          "group-focus-visible:ring-2 group-focus-visible:ring-ring/60 group-focus-visible:ring-inset"
                       )}
                       style={{
                         height: row.size,
