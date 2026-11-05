@@ -27,6 +27,7 @@ import {
   Circle,
   ExternalLink,
   FileSearch,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -1095,32 +1096,60 @@ export default function App() {
 
       {/* M4：源刷新结果反馈 */}
       {refreshResult && refreshResult.length > 0 && (
-        <div className="border-b bg-card px-4 py-2">
-          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <RefreshCw className="h-3 w-3" /> 软件源刷新结果
+        <div
+          role="status"
+          className="flex items-start gap-2 border-b bg-card px-4 py-2"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> 软件源刷新结果
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {refreshResult.map((s, i) => (
+                <Badge
+                  key={i}
+                  variant={s.ok ? "success" : "destructive"}
+                  title={s.detail}
+                >
+                  {s.ok ? (
+                    <CheckCircle2 aria-hidden="true" />
+                  ) : (
+                    <AlertTriangle aria-hidden="true" />
+                  )}
+                  {s.name}
+                </Badge>
+              ))}
+            </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {refreshResult.map((s, i) => (
-              <Badge
-                key={i}
-                variant={s.ok ? "success" : "destructive"}
-                title={s.detail}
-              >
-                {s.ok ? (
-                  <CheckCircle2 aria-hidden="true" />
-                ) : (
-                  <AlertTriangle aria-hidden="true" />
-                )}
-                {s.name}
-              </Badge>
-            ))}
-          </div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="shrink-0"
+            onClick={() => setRefreshResult(null)}
+            aria-label="关闭刷新结果"
+            title="关闭刷新结果"
+          >
+            <X aria-hidden="true" />
+          </Button>
         </div>
       )}
       {refreshError && (
-        <div className="flex items-start gap-2 border-b bg-danger-subtle px-4 py-2 text-sm text-danger-subtle-foreground">
+        <div
+          role="alert"
+          className="flex items-start gap-2 border-b bg-danger-subtle px-4 py-2 text-sm text-danger-subtle-foreground"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>刷新源失败：{refreshError}</span>
+          <span className="min-w-0 flex-1">刷新源失败：{refreshError}</span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="shrink-0"
+            onClick={() => setRefreshError(null)}
+            aria-label="关闭刷新错误"
+            title="关闭刷新错误"
+          >
+            <X aria-hidden="true" />
+          </Button>
         </div>
       )}
 

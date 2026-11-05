@@ -37,15 +37,28 @@ export function SettingsDialog({
   settings,
   onSave,
 }: SettingsDialogProps) {
-  // 本地草稿：打开时由父传入初始值，保存成功后同步；保存失败保留草稿供重试
-  const [draft, setDraft] = useState<ViewFilter>(settings.default_view);
+  // 草稿：null 表示「本次打开还没改过」，显示值直接读父组件的持久化值。
+  // 组件在应用启动时就已挂载，useState 的初始值只会取一次；用派生值可保证
+  // 每次打开的首帧就是正确选项，不需要在打开时写状态。
+  const [draft, setDraft] = useState<ViewFilter | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const value = draft ?? settings.default_view;
+
+  // 所有关闭路径（取消 / Esc / 遮罩 / 保存成功）统一清理草稿
+  const closeDialog = () => {
+    setDraft(null);
+    setSaveError(null);
+    onOpenChange(false);
+  };
+
   const handleOpenChange = (next: boolean) => {
-    if (next) {
-      // 重新打开时以当前持久化值为准
-      setDraft(settings.default_view);
+    // 保存进行中不允许 Esc / 遮罩 / × 关闭：否则请求失败的错误会落在
+    // 已经关闭的弹窗里，下次打开时变成一条无归属的报错。
+    if (!next && saving) return;
+    if (!next) {
+      setDraft(null);
       setSaveError(null);
     }
     onOpenChange(next);
@@ -55,8 +68,8 @@ export function SettingsDialog({
     setSaving(true);
     setSaveError(null);
     try {
-      await onSave({ default_view: draft });
-      onOpenChange(false);
+      await onSave({ default_view: value });
+      closeDialog();
     } catch (e) {
       setSaveError(String(e));
     } finally {
@@ -66,7 +79,13 @@ export function SettingsDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="sm:max-w-md"
+        // WebKitGTK 下本弹窗会出现整框闪动：关闭进场缩放动画与遮罩模糊，
+        // 只影响这一个弹窗，其它 Dialog 行为不变。
+        animated={false}
+        blurredOverlay={false}
+      >
         <DialogHeader>
           <DialogTitle>设置</DialogTitle>
           <DialogDescription>
@@ -83,7 +102,7 @@ export function SettingsDialog({
             className="flex flex-col gap-2"
           >
             {VIEW_OPTIONS.map((opt) => {
-              const checked = draft === opt.value;
+              const checked = value === opt.value;
               return (
                 <label
                   key={opt.value}
@@ -125,7 +144,7 @@ export function SettingsDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+          <Button variant="outline" onClick={closeDialog} disabled={saving}>
             取消
           </Button>
           <Button onClick={() => void handleSave()} disabled={saving}>
