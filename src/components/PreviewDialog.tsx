@@ -23,7 +23,12 @@ import {
   changeActionTone,
   txnOpDanger,
 } from "@/types";
-import type { PackageEntry, Transaction, TxnOp } from "@/types";
+import type { Transaction, TxnOp } from "@/types";
+
+/** 本次预览的对象：标题只读它，不读可变的「当前选中包」 */
+export type PreviewSubject =
+  | { kind: "package"; name: string }
+  | { kind: "system" };
 
 export interface PreviewState {
   op: TxnOp;
@@ -32,6 +37,8 @@ export interface PreviewState {
   /** 高风险操作（dist-upgrade）需二次确认 */
   highRisk: boolean;
   txn: Transaction | null;
+  /** 发起这次预览时锁定的对象（FR-ROB-01） */
+  subject: PreviewSubject;
 }
 
 interface PreviewDialogProps {
@@ -41,7 +48,6 @@ interface PreviewDialogProps {
   applying: boolean;
   /** 高风险操作（dist-upgrade）二次确认是否已点过 */
   riskConfirmed: boolean;
-  selected: PackageEntry | null;
   onClose: () => void;
   /** 点击主要按钮（含高风险二次确认判定，逻辑由父组件或本组件判定） */
   onPrimaryClick: () => void;
@@ -53,11 +59,11 @@ export function PreviewDialog({
   error,
   applying,
   riskConfirmed,
-  selected,
   onClose,
   onPrimaryClick,
 }: PreviewDialogProps) {
   const txn = preview?.txn ?? null;
+  const subject = preview?.subject ?? null;
   // UI-R4 / US-UIR-04：等效命令复制后的短暂「已复制」态
   const [copied, setCopied] = useState(false);
 
@@ -80,9 +86,9 @@ export function PreviewDialog({
         <DialogHeader>
           <DialogTitle>变更预览</DialogTitle>
           <DialogDescription>
-            {selected ? (
+            {subject?.kind === "package" ? (
               <>
-                即将对 <span className="font-medium">{selected.name}</span> 执行
+                即将对 <span className="font-medium">{subject.name}</span> 执行
               </>
             ) : (
               <>即将执行</>
@@ -118,7 +124,7 @@ export function PreviewDialog({
             <span>
               正在计算
               {preview?.label ?? "操作"}
-              {selected ? `「${selected.name}」` : "全部可升级包"}
+              {subject?.kind === "package" ? `「${subject.name}」` : ""}
               的依赖关系…
             </span>
             <span className="text-xs opacity-70">（apt 计算依赖树，通常需数秒）</span>
@@ -198,7 +204,7 @@ export function PreviewDialog({
               <span>共 {txn.changes.length} 项变更</span>
             </div>
             {txn.changes.length > 0 && (
-              <p className="text-[11px] text-muted-foreground/80">
+              <p className="text-xs text-muted-foreground">
                 大小为估算值，未扣除本地缓存；实际以下载与安装过程为准。
               </p>
             )}

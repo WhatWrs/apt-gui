@@ -1,6 +1,7 @@
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
 import "./styles.css";
 
@@ -11,13 +12,15 @@ const Preview = usePreview ? lazy(() => import("./Preview")) : null;
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {Preview ? (
-      <Suspense fallback={null}>
-        <Preview />
-      </Suspense>
-    ) : (
-      <App />
-    )}
+    <ErrorBoundary>
+      {Preview ? (
+        <Suspense fallback={null}>
+          <Preview />
+        </Suspense>
+      ) : (
+        <App />
+      )}
+    </ErrorBoundary>
     {/* UI-R4 / US-UIR-03：sonner 全局 toast 出口 */}
     <Toaster />
   </React.StrictMode>

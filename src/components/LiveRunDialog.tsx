@@ -39,6 +39,8 @@ import {
 export interface LiveRunState {
   title: string;
   lines: string[];
+  /** 是否曾丢弃过早输出（FR-ROB-05：面板有行数上限） */
+  linesTruncated?: boolean;
   running: boolean;
   status: "running" | "done" | "cancelled" | "failed";
   /** 本次执行的唯一 id（US-UIR-05b）：取消请求必须带它，防止误伤下一次执行 */
@@ -74,12 +76,29 @@ export function LiveRunDialog({
   // 已经为本轮执行发过中断请求：按钮置灰，避免重复投递（第二轮请求没有意义）
   const [requested, setRequested] = useState(false);
 
-  // 面板新增行时自动滚动到底部
+  // 是否「贴底」：用户向上回看时不抢滚动，滚回底部后恢复自动跟随（FR-ROB-05）
+  const stickToBottomRef = useRef(true);
+  const handleScroll = () => {
+    const el = liveRef.current;
+    if (!el) return;
+    stickToBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
+
+  // 面板新增行时，仅在用户本来就贴底时才跟随
   useEffect(() => {
-    if (liveRef.current) {
+    if (stickToBottomRef.current && liveRef.current) {
       liveRef.current.scrollTop = liveRef.current.scrollHeight;
     }
   }, [liveRun?.lines]);
+
+  // 重新打开面板时回到最新输出
+  useEffect(() => {
+    if (open && liveRef.current) {
+      stickToBottomRef.current = true;
+      liveRef.current.scrollTop = liveRef.current.scrollHeight;
+    }
+  }, [open]);
 
   // 面板关闭时收起确认框，避免残留到下一次执行
   useEffect(() => {
@@ -149,15 +168,31 @@ export function LiveRunDialog({
                   />
                 )}
                 {liveRun?.running ? "执行中" : "已结束"} ·{" "}
-                <span className="tabular-nums">
+                <span
+                  className="tabular-nums"
+                  title={
+                    liveRun?.linesTruncated
+                      ? "较早的输出已省略，仅保留最近的行"
+                      : undefined
+                  }
+                >
                   {(liveRun?.lines.length ?? 0).toLocaleString()} 行
+                  {liveRun?.linesTruncated ? "（较早已省略）" : ""}
                 </span>
               </span>
             </div>
             <div
               ref={liveRef}
+              onScroll={handleScroll}
               className="h-64 overflow-y-auto bg-terminal p-3 font-mono text-xs leading-relaxed text-terminal-foreground"
             >
+              {liveRun?.linesTruncated && (
+                <div className="mb-1 border-b border-terminal-foreground/20 pb-1 text-terminal-foreground/60">
+                  [较早输出已省略，仅保留最近 ${
+                    liveRun.lines.length.toLocaleString()
+                  } 行]
+                </div>
+              )}
               {liveRun && liveRun.lines.length === 0 && liveRun.running ? (
                 <span className="text-terminal-foreground/60">
                   等待授权并执行…

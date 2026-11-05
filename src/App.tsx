@@ -42,6 +42,7 @@ import {
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { formatBytes } from "@/lib/format";
+import { appendLines } from "@/lib/liveRun";
 import { invalidatePackageIcon } from "@/lib/packageIcons";
 import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
 import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
@@ -129,6 +130,23 @@ function newRunId(): string {
 /** broken 包修复命令（D5：本期只提供可复制命令，不做一键修复） */
 const REPAIR_CMD = "sudo dpkg --configure -a";
 
+/** 列表行高：虚拟列表估算与骨架屏共用同一份真相 */
+const ROW_HEIGHT = 52;
+
+/** 向实时面板追加输出，并维持行数上限（FR-ROB-05） */
+function pushOutput(
+  prev: LiveRunState | null,
+  ...lines: string[]
+): LiveRunState | null {
+  if (!prev) return prev;
+  const result = appendLines(prev.lines, lines);
+  return {
+    ...prev,
+    lines: result.lines,
+    linesTruncated: Boolean(prev.linesTruncated) || result.dropped > 0,
+  };
+}
+
 export default function App() {
   const [packages, setPackages] = useState<PackageEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -142,7 +160,19 @@ export default function App() {
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // 错误按域拆开：详情失败不得把整个列表替换成错误页（FR-ROB-03）
+  const [listError, setListError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  /** 列表请求序号：只有最后一次请求的响应可以落地（FR-ROB-02） */
+  const listSeqRef = useRef(0);
+  /** 预览计算序号：关闭弹窗或发起新预览都会让在途结果作废（FR-ROB-01） */
+  const previewSeqRef = useRef(0);
+  /** 防抖回调读取「触发那一刻」的视图，避免闭包快照过期（FR-ROB-02） */
+  const viewRef = useRef<ViewFilter>("upgradable");
+  /** 后台刷新（写操作结束后）读取当前搜索词，避免把旧查询结果盖回列表 */
+  const queryRef = useRef("");
+  /** 连续遇到锁错误的次数，让用户知道不是无限静默重试（FR-ROB-12） */
+  const lockAttemptRef = useRef(0);
   const [selected, setSelected] = useState<PackageEntry | null>(null);
   const [detail, setDetail] = useState<PackageDetailT | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -151,6 +181,12 @@ export default function App() {
   useEffect(() => {
     selectedNameRef.current = selected?.name ?? null;
   }, [selected]);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+  useEffect(() => {
+    queryRef.current = query;
+  }, [query]);
   /** 键盘活动项（与 selected 分离）：移动只改这里，Enter 才请求详情 */
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -232,25 +268,26 @@ export default function App() {
   const handleWriteError = useCallback(
     (e: unknown, retry: () => void): boolean => {
       const werr = parseWriteError(e);
+      if (werr.kind !== "lockheld" && werr.kind !== "busy") return false;
+      const attempt = ++lockAttemptRef.current;
       if (werr.kind === "lockheld") {
         setLockWait({
           kind: "lockheld",
           holder: werr.holder,
           message:
             "系统包管理锁正被外部进程占用，为避免与系统任务冲突，本次操作被暂停。",
+          attempt,
           retry,
         });
-        return true;
-      }
-      if (werr.kind === "busy") {
+      } else {
         setLockWait({
           kind: "busy",
           message: "本工具正在执行另一项操作。为安全起见，本次操作已暂停。",
+          attempt,
           retry,
         });
-        return true;
       }
-      return false;
+      return true;
     },
     []
   );
@@ -263,9 +300,7 @@ export default function App() {
     (async () => {
       const u = await listen<string>("txn://output", (e) => {
         setLiveRun((prev) =>
-          prev && prev.running
-            ? { ...prev, lines: [...prev.lines, e.payload] }
-            : prev
+          prev && prev.running ? pushOutput(prev, e.payload) : prev
         );
       });
       if (cancelled) u();
@@ -286,18 +321,25 @@ export default function App() {
   const debounceRef = useRef<number | undefined>(undefined);
 
   // 加载列表（防抖 300ms 自动搜索，对应 NFR-02）
+  //
+  // 每次请求带序号：晚到的旧响应整包丢弃，否则「切视图 / 连续输入」时
+  // 旧结果会覆盖新结果，出现「标签选中已安装、列表却是全部」。
   const load = useCallback(
     async (q: string, v: ViewFilter, showLoading = true) => {
+      const seq = ++listSeqRef.current;
       if (showLoading) setLoading(true);
       try {
         const page = await searchPackages(q, v, 0, 500);
+        if (seq !== listSeqRef.current) return;
         setPackages(page.items);
         setTotal(page.total);
-        setError(null);
+        setListError(null);
       } catch (e) {
-        setError(String(e));
+        if (seq !== listSeqRef.current) return;
+        setListError(String(e));
       } finally {
-        if (showLoading) setLoading(false);
+        // 最新一次请求收尾时才熄灯：否则「先切视图、再输入」时骨架屏会卡住
+        if (seq === listSeqRef.current) setLoading(false);
       }
     },
     []
@@ -341,6 +383,25 @@ export default function App() {
     }
   };
 
+  /** 重新检测 broken 状态并同步横幅；修复后横幅必须能消失（FR-ROB-11） */
+  const recheckBroken = useCallback(async (notify = true) => {
+    try {
+      const report = await detectBroken();
+      setBrokenNotice(report.has_broken ? report.detail : null);
+      if (notify) {
+        if (report.has_broken) {
+          toast.warning("仍有包处于未完成的配置状态。", {
+            description: report.detail,
+          });
+        } else {
+          toast.success("未检测到受损包。");
+        }
+      }
+    } catch (e) {
+      if (notify) toast.error(`损坏检测失败：${String(e)}`);
+    }
+  }, []);
+
   const afterCancelled = async (label: string) => {
     try {
       const report = await detectBroken();
@@ -355,6 +416,8 @@ export default function App() {
           },
         });
       } else {
+        // 中断后系统是干净的：清除上一次遗留的横幅，避免提示永久挂着
+        setBrokenNotice(null);
         toast.info(
           `已中断${label}；当前未检测到受损包。若之后出现异常，可执行 ${REPAIR_CMD}。`
         );
@@ -365,15 +428,15 @@ export default function App() {
         `${label}已中断，但损坏检测失败：${String(e)}。建议手动执行 ${REPAIR_CMD}。`
       );
     } finally {
-      void load(query, view, false);
+      void load(queryRef.current, viewRef.current, false);
       void refreshInstalledCount();
     }
   };
 
   // UI-R5 / US-UIR-05b：向当前执行发送中断请求。
   //
-  // 返回 true = 请求已投递（或任务已结束，无需重试）；false = 尚未进入可中断阶段，
-  // 调用方应恢复按钮让用户稍后再试——绝不静默丢弃用户的取消意图。
+  // 返回 true = 请求已投递；false = 未投递（任务已结束或尚未进入可中断阶段），
+  // 调用方必须恢复按钮。返回 true 却实际没投递，会让界面撒谎（FR-ROB-13）。
   const handleCancelRun = async (): Promise<boolean> => {
     const runId = liveRun?.runId;
     if (!runId) return false;
@@ -382,10 +445,10 @@ export default function App() {
       const delivered = await cancelRun(runId);
       if (delivered) {
         toast.info("已发送中断请求，等待 apt/dpkg 退出…");
-      } else {
-        toast.info("任务已结束，无需中断。");
+        return true;
       }
-      return true;
+      toast.info("任务已结束，无需中断。");
+      return false;
     } catch (e) {
       // 典型情形：后端仍在预演/取锁，helper 尚未拉起，暂无控制通道
       toast.info(`执行尚未进入可中断阶段，请稍后再试一次。（${String(e)}）`);
@@ -429,12 +492,22 @@ export default function App() {
     setQuery(q);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
-      void load(q, view, false);
+      debounceRef.current = undefined;
+      // 读 ref 而不是闭包里的 view：定时器创建后用户可能已切换视图
+      void load(q, viewRef.current, false);
     }, 300);
   };
 
   // 切换视图筛选立即重查
+  //
+  // 必须先取消未触发的搜索防抖，否则旧视图的定时器会在新视图之后
+  // 再发一次请求，把刚加载的结果覆盖掉（FR-ROB-02）。
   const onViewChange = (v: ViewFilter) => {
+    if (debounceRef.current) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = undefined;
+    }
+    viewRef.current = v;
     setView(v);
     void load(query, v);
   };
@@ -445,13 +518,16 @@ export default function App() {
     setSelected(entry);
     setDetailLoading(true);
     setDetail(null);
+    setDetailError(null);
     try {
       const fresh = await getPackageDetail(entry.name);
       // 快速切换选中时，丢弃过期响应，避免详情串包
       if (selectedNameRef.current === entry.name) setDetail(fresh);
     } catch (e) {
-      if (selectedNameRef.current === entry.name) setDetail(null);
-      setError(String(e));
+      if (selectedNameRef.current === entry.name) {
+        setDetail(null);
+        setDetailError(String(e));
+      }
     } finally {
       if (selectedNameRef.current === entry.name) setDetailLoading(false);
     }
@@ -473,7 +549,9 @@ export default function App() {
         : selected.status === "upgradable"
           ? "升级"
           : "安装";
-    setPreview({ op, label, highRisk: false, txn: null });
+    const subject = { kind: "package" as const, name: pkgName };
+    const seq = ++previewSeqRef.current;
+    setPreview({ op, label, highRisk: false, txn: null, subject });
     setRiskConfirmed(false);
     setPreviewLoading(true);
     setPreviewError(null);
@@ -481,11 +559,14 @@ export default function App() {
     void (async () => {
       try {
         const txn = await resolveChanges(op, [pkgName]);
-        setPreview({ op, label, highRisk: false, txn });
+        // 关闭弹窗或已发起新的预览：旧结果整包丢弃，不覆盖界面
+        if (seq !== previewSeqRef.current) return;
+        setPreview({ op, label, highRisk: false, txn, subject });
       } catch (e) {
+        if (seq !== previewSeqRef.current) return;
         setPreviewError(String(e));
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewSeqRef.current) setPreviewLoading(false);
       }
     })();
   };
@@ -494,7 +575,9 @@ export default function App() {
   const startSystemOp = (op: TxnOp) => {
     const label = txnOpLabel[op];
     const highRisk = op === "dist-upgrade";
-    setPreview({ op, label, highRisk, txn: null });
+    const subject = { kind: "system" as const };
+    const seq = ++previewSeqRef.current;
+    setPreview({ op, label, highRisk, txn: null, subject });
     setRiskConfirmed(false);
     setPreviewLoading(true);
     setPreviewError(null);
@@ -502,13 +585,23 @@ export default function App() {
     void (async () => {
       try {
         const txn = await resolveChanges(op, []);
-        setPreview({ op, label, highRisk, txn });
+        if (seq !== previewSeqRef.current) return;
+        setPreview({ op, label, highRisk, txn, subject });
       } catch (e) {
+        if (seq !== previewSeqRef.current) return;
         setPreviewError(String(e));
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewSeqRef.current) setPreviewLoading(false);
       }
     })();
+  };
+
+  /** 关闭预览：同时作废在途计算，防止晚到的结果把弹窗重新打开（FR-ROB-01） */
+  const closePreview = () => {
+    previewSeqRef.current++;
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
   };
 
   // M4：刷新包索引（IF-05，逐源反馈；M5 起经提权 + 实时输出）
@@ -535,7 +628,7 @@ export default function App() {
         p ? { ...p, running: false, status: "done" } : p
       );
       // 源刷新后候选版本可能变化，重载列表
-      void load(query, view, false);
+      void load(queryRef.current, viewRef.current, false);
       void refreshInstalledCount();
       if (selected) void syncSelectedDetail(selected.name);
     } catch (e) {
@@ -667,10 +760,11 @@ export default function App() {
     // 保存本次事务与标签，供锁错误「等待重试」时复用
     const txn = preview.txn;
     const label = preview.label;
+    lockAttemptRef.current = 0;
     setApplying(true);
-    setPreviewError(null);
-    // 确认后立即关闭预览弹窗，转入实时执行面板（避免两弹窗叠加）
-    setPreview(null);
+    // 确认后立即关闭预览弹窗，转入实时执行面板（避免两弹窗叠加）。
+    // 同时作废可能存在的在途计算，防止它把弹窗重新打开。
+    closePreview();
     // M5：打开实时输出面板，采集 apt 逐行输出（FR-07）
     let runId = newRunId();
     setLiveRun({
@@ -702,6 +796,8 @@ export default function App() {
             ...done.changes.map((c) => c.pkg),
           ]);
           for (const name of affected) invalidatePackageIcon(name);
+          // 写操作可能顺带修好 broken 包：静默重检，已恢复则撤掉横幅
+          void recheckBroken(false);
         } else {
           toast.error(`操作返回状态：${done.state}。`, viewOutput);
         }
@@ -718,9 +814,8 @@ export default function App() {
               }
             : p
         );
-        setPreview(null);
         // 刷新列表状态（安装/卸载/升级后 status 变化）
-        void load(query, view, false);
+        void load(queryRef.current, viewRef.current, false);
         // 索引已重载：同步当前选中包的详情与状态，避免详情页停留在旧快照
         if (selected) void syncSelectedDetail(selected.name);
       } catch (e) {
@@ -742,7 +837,6 @@ export default function App() {
         }
         // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试 apply）
         if (handleWriteError(e, () => void run())) return;
-        setPreviewError(String(e));
         toast.error(`操作失败：${String(e)}`, {
           action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
         });
@@ -761,13 +855,13 @@ export default function App() {
   const virtualizer = useVirtualizer({
     count: packages.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 52,
+    estimateSize: () => ROW_HEIGHT,
     overscan: 8,
   });
 
   const rows = virtualizer.getVirtualItems();
 
-  const listReady = !loading && !error && packages.length > 0;
+  const listReady = !loading && !listError && packages.length > 0;
 
   // 结果集变化后重置活动项，避免索引越界或指向旧结果
   useEffect(() => {
@@ -817,7 +911,7 @@ export default function App() {
     <div className="flex h-screen min-w-0 flex-col bg-background">
       {/* 导航层：品牌 + 三个一级页面 + 全局设置。
           页面标题不再重复出现在工具栏里（窗口标题已表达）。 */}
-      <header className="flex h-12 shrink-0 items-center gap-5 border-b bg-card px-4">
+      <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-card px-4 sm:gap-5">
         <div className="flex shrink-0 items-center gap-2">
           <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
             <PackageGlyph className="h-4 w-4" aria-hidden="true" />
@@ -864,7 +958,7 @@ export default function App() {
       {/* 上下文层：搜索是主角，视图切换是单选，写操作收进「操作」菜单。
           flex-wrap 防止窄窗口把「操作」推出视口（1024 基线不许出现横向滚动）。 */}
       <div className="flex flex-wrap items-center gap-2 border-b bg-card px-4 py-2.5">
-        <div className="relative min-w-[12rem] max-w-xl flex-1">
+        <div className="relative min-w-48 max-w-xl flex-1">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={query}
@@ -891,7 +985,10 @@ export default function App() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => void doRefresh()}
+          onClick={() => {
+            lockAttemptRef.current = 0;
+            void doRefresh();
+          }}
           disabled={refreshing}
           title="刷新软件源索引（apt update）"
         >
@@ -948,7 +1045,13 @@ export default function App() {
               </span>
             </DropdownMenuItem>
             {/* 普通项：清理缓存（直接执行，无预览） */}
-            <DropdownMenuItem onClick={() => void doClean()} disabled={cleaning}>
+            <DropdownMenuItem
+              onClick={() => {
+                lockAttemptRef.current = 0;
+                void doClean();
+              }}
+              disabled={cleaning}
+            >
               <Database className="h-4 w-4 text-muted-foreground" />
               <span>
                 <span className="block font-medium">清理缓存</span>
@@ -963,11 +1066,29 @@ export default function App() {
 
       {/* M5：NFR-06 启动检测 broken 包提示 */}
       {brokenNotice && (
-        <div className="flex items-start gap-2 border-b border-warning-subtle bg-warning-subtle px-4 py-2 text-sm text-warning-subtle-foreground">
+        <div className="flex flex-wrap items-start gap-2 border-b border-warning-subtle bg-warning-subtle px-4 py-2 text-sm text-warning-subtle-foreground">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>
+          <span className="min-w-0 flex-1">
             <span className="font-medium">系统存在未完成的安装状态：</span>
             {brokenNotice}
+          </span>
+          {/* FR-ROB-11：提示必须可操作，且修复后能消失；仍不提供一键修复（D5） */}
+          <span className="flex shrink-0 items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void copyRepairCommand()}
+            >
+              复制修复命令
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void recheckBroken()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              重新检测
+            </Button>
           </span>
         </div>
       )}
@@ -1013,8 +1134,15 @@ export default function App() {
             selected ? "hidden sm:flex" : "flex w-full"
           )}
         >
-          <div className="flex h-9 shrink-0 items-center justify-between border-b px-4 text-xs text-muted-foreground">
-            <span>共 {total.toLocaleString()} 个包</span>
+          <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b px-4 py-1 text-xs text-muted-foreground">
+            <span>
+              共 {total.toLocaleString()} 个包
+              {/* FR-ROB-04：只取前 500 条，必须让用户知道这不是全部 */}
+              {!loading &&
+                !listError &&
+                total > packages.length &&
+                `（显示前 ${packages.length.toLocaleString()} 条，请细化搜索）`}
+            </span>
             <button
               onClick={() => void load(query, view)}
               className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
@@ -1037,7 +1165,11 @@ export default function App() {
             {loading && (
               <div className="divide-y">
                 {Array.from({ length: 10 }).map((_, i) => (
-                  <div key={i} className="flex h-[52px] flex-col justify-center gap-1.5 px-4">
+                  <div
+                    key={i}
+                    style={{ height: ROW_HEIGHT }}
+                    className="flex flex-col justify-center gap-1.5 px-4"
+                  >
                     <div className="h-3.5 w-1/3 animate-pulse rounded bg-muted" />
                     <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
                   </div>
@@ -1045,12 +1177,12 @@ export default function App() {
               </div>
             )}
 
-            {!loading && error && (
+            {!loading && listError && (
               <StatePanel
                 tone="danger"
                 icon={<AlertTriangle className="h-5 w-5" />}
                 title="加载失败"
-                description={error}
+                description={listError}
                 action={
                   <Button
                     variant="outline"
@@ -1063,7 +1195,7 @@ export default function App() {
               />
             )}
 
-            {!loading && !error && packages.length === 0 && (
+            {!loading && !listError && packages.length === 0 && (
               <StatePanel
                 icon={<Search className="h-5 w-5" />}
                 title="没有匹配的包"
@@ -1075,7 +1207,7 @@ export default function App() {
               />
             )}
 
-            {!loading && !error && packages.length > 0 && (
+            {!loading && !listError && packages.length > 0 && (
               <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
                 {rows.map((row) => {
                   const pkg = packages[row.index];
@@ -1109,7 +1241,7 @@ export default function App() {
                       <span
                         aria-hidden="true"
                         className={cn(
-                          "absolute inset-y-2 left-0 w-[3px] rounded-r-full",
+                          "absolute inset-y-2 left-0 w-1 rounded-r-full",
                           isSelected ? "bg-primary" : "bg-transparent"
                         )}
                       />
@@ -1174,7 +1306,7 @@ export default function App() {
 
               {/* 标题区：包名是页面上唯一的一级视觉主角 */}
               <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
-                <div className="flex min-w-0 flex-1 basis-64 items-start gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
                   <PackageIcon
                     name={selected.name}
                     size={32}
@@ -1307,7 +1439,7 @@ export default function App() {
                       className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"
                     >
                       依赖
-                      <span className="text-muted-foreground/80">
+                      <span className="text-muted-foreground">
                         {detail.depends.length}
                       </span>
                     </h3>
@@ -1320,7 +1452,7 @@ export default function App() {
                       className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"
                     >
                       反向依赖
-                      <span className="text-muted-foreground/80">
+                      <span className="text-muted-foreground">
                         {detail.reverse_depends.length}
                       </span>
                     </h3>
@@ -1334,10 +1466,22 @@ export default function App() {
                 </div>
               )}
 
-              {error && !detailLoading && (
-                <div className="mt-4 flex items-start gap-2 rounded-lg bg-danger-subtle p-3 text-sm text-danger-subtle-foreground">
+              {detailError && !detailLoading && (
+                <div
+                  role="alert"
+                  className="mt-4 flex items-start gap-2 rounded-lg bg-danger-subtle p-3 text-sm text-danger-subtle-foreground"
+                >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{error}</span>
+                  <div className="min-w-0 space-y-2">
+                    <p>详情加载失败：{detailError}</p>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void select(selected)}
+                    >
+                      重试
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1369,10 +1513,10 @@ export default function App() {
             aria-hidden="true"
             className={cn(
               "h-1.5 w-1.5 rounded-full",
-              loading ? "bg-warning" : error ? "bg-destructive" : "bg-success"
+              loading ? "bg-warning" : listError ? "bg-destructive" : "bg-success"
             )}
           />
-          {loading ? "索引加载中" : error ? "索引异常" : "索引就绪"}
+          {loading ? "索引加载中" : listError ? "索引异常" : "索引就绪"}
         </span>
         {/* 后台任务入口：面板关闭后仍可从这里重新打开（不自动弹窗打扰） */}
         {liveRun && !liveRunOpen && (
@@ -1394,7 +1538,7 @@ export default function App() {
                       : "bg-success"
               )}
             />
-            <span className="max-w-[12rem] truncate">
+            <span className="max-w-48 truncate">
               {liveRun.running
                 ? `${liveRun.title}执行中…`
                 : `查看${liveRun.title}输出`}
@@ -1559,8 +1703,7 @@ export default function App() {
         error={previewError}
         applying={applying}
         riskConfirmed={riskConfirmed}
-        selected={selected}
-        onClose={() => setPreview(null)}
+        onClose={closePreview}
         onPrimaryClick={() => {
           // 高风险操作（dist-upgrade）：第一次点击进入二次确认，再点才执行
           if (preview?.highRisk && !riskConfirmed) {
@@ -1643,15 +1786,18 @@ function TabButton({
     <button
       onClick={onClick}
       aria-current={active ? "page" : undefined}
+      // 窄屏只留图标：文字隐藏后，可访问名称必须由 aria-label 提供
+      aria-label={label}
+      title={label}
       className={cn(
-        "relative flex items-center gap-1.5 px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        "relative flex items-center gap-1.5 px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 sm:px-3",
         active
           ? "text-primary"
           : "text-muted-foreground hover:text-foreground"
       )}
     >
       {icon}
-      {label}
+      <span className="hidden sm:inline">{label}</span>
       <span
         aria-hidden="true"
         className={cn(

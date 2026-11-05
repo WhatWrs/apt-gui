@@ -1,11 +1,11 @@
 // 互斥视图切换控件（segmented control）。
 //
-// 语义是单选而不是三个独立按钮：屏幕阅读器读到的是一个 tablist，
-// 视觉上只有"当前这一项"承担主色面板，其余项降为灰字。
-// 只做展示，不接管任何业务状态。
+// 语义是单选而不是标签页：它切换的是列表的数据筛选，没有对应的 tabpanel。
+// 用原生 radio 承载交互，方向键、Tab、读屏朗读都交给浏览器；
+// 本组件只负责把 radio 画成「当前项亮、其余项灰」的样子。
 
-import type { ReactNode } from "react";
-import { cn } from "cn";
+import { useId, type ReactNode } from "react";
+import { cn } from "@/lib/utils";
 
 export interface SegmentedOption<T extends string> {
   value: T;
@@ -28,9 +28,11 @@ export function Segmented<T extends string>({
   ariaLabel: string;
   className?: string;
 }) {
+  const groupName = useId();
+
   return (
     <div
-      role="tablist"
+      role="radiogroup"
       aria-label={ariaLabel}
       className={cn(
         "inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5",
@@ -39,33 +41,37 @@ export function Segmented<T extends string>({
     >
       {options.map((option) => {
         const selected = option.value === value;
+        const id = `${groupName}-${option.value}`;
         return (
-          <button
-            key={option.value}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            onClick={() => onChange(option.value)}
-            className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-              selected
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            {option.icon}
-            {option.label}
-            {typeof option.count === "number" && (
-              <span
-                className={cn(
-                  "tabular-nums",
-                  selected ? "text-muted-foreground" : "text-muted-foreground/80"
-                )}
-              >
-                {option.count}
-              </span>
-            )}
-          </button>
+          <span key={option.value} className="inline-flex">
+            <input
+              type="radio"
+              id={id}
+              name={groupName}
+              value={option.value}
+              checked={selected}
+              onChange={() => onChange(option.value)}
+              className="peer sr-only"
+            />
+            <label
+              htmlFor={id}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors select-none",
+                "peer-focus-visible:ring-2 peer-focus-visible:ring-ring/60",
+                selected
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {option.icon}
+              {option.label}
+              {typeof option.count === "number" && (
+                <span className="tabular-nums text-muted-foreground">
+                  {option.count}
+                </span>
+              )}
+            </label>
+          </span>
         );
       })}
     </div>
