@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
 
+use crate::apt_query::{self, AptQueryOutcome};
 use crate::audit::AuditStore;
 use crate::backend::{
     is_valid_pkg_spec, validate_file_query_path, validate_pkg_names, Backend, ViewFilter,
@@ -53,11 +54,15 @@ impl AptBackend {
     /// `data_dir`：应用数据目录（Linux 下 `~/.local/share/<identifier>/`），
     /// 审计记录持久化于此（用户运行期可写，**不需要 root**）。
     pub fn new(data_dir: PathBuf) -> Result<Self, String> {
-        let index = PackageIndex::from_fs(
+        let mut index = PackageIndex::from_fs(
             "/var/lib/dpkg/status",
             "/var/lib/apt/lists",
             debian_arch(),
         )?;
+        // 启动期校准：apt 是「可升级」的唯一权威。失败不阻断启动——
+        // 索引退回版本比较，并在列表响应里带上「口径未校验」标志。
+        // 这里没有输出通道，警告由 UInt 通过 Page.extensions 呈现。
+        let _ = calibrate(&mut index);
         Ok(Self {
             index: Arc::new(RwLock::new(Arc::new(index))),
             lock: LockGuard::default(),
@@ -81,7 +86,14 @@ impl AptBackend {
             "/var/lib/apt/lists",
             debian_arch(),
         ) {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                // 写操作后系统状态已变，可升级口径必须重新问 apt。
+                // 问不到就降级并显式标注，绝不把版本比较的结果当真。
+                if let Err(reason) = calibrate(&mut fresh) {
+                    on_output(&format!(
+                        "[警告] 可升级口径未与 apt 对齐（{reason}），本次按版本号推断"
+                    ));
+                }
                 let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Arc::new(fresh);
             }
@@ -685,6 +697,23 @@ fn merge_history_entries(
     entries.sort_by(|a, b| b.ts.cmp(&a.ts));
     entries.truncate(limit);
     entries
+}
+
+/// 用 apt 的权威口径校准索引中的「可升级」判定。
+///
+/// 成功则覆盖版本比较的初判；失败则把它标记为未校验（UI 必须显式提示），
+/// **不返回空结果冒充「没有更新」**。
+fn calibrate(index: &mut PackageIndex) -> Result<(), String> {
+    match apt_query::query_system("/var/lib/apt/lists") {
+        AptQueryOutcome::Ok(query) => {
+            index.apply_apt_query(&query);
+            Ok(())
+        }
+        AptQueryOutcome::Unavailable { reason } => {
+            index.mark_uncalibrated(reason.clone());
+            Err(reason)
+        }
+    }
 }
 
 /// Rust 架构名 → Debian 架构名映射

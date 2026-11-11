@@ -17,6 +17,10 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub struct RawPackage {
     pub name: String,
+    /// 包架构（`Architecture:` 字段，如 `amd64`、`i386`、`all`）
+    ///
+    /// lists 索引与 dpkg status 都有该字段；缺失时为 None（旧格式/裁剪样本）。
+    pub architecture: Option<String>,
     /// lists 索引的可用版本
     pub version: String,
     /// dpkg status 的已安装版本
@@ -76,6 +80,7 @@ pub fn parse_index(text: &str) -> Vec<RawPackage> {
                 }
                 cur = Some(RawPackage {
                     name: value.to_string(),
+                    architecture: None,
                     version: String::new(),
                     installed_version: None,
                     raw_status: None,
@@ -86,6 +91,11 @@ pub fn parse_index(text: &str) -> Vec<RawPackage> {
                     homepage: None,
                     depends: None,
                 });
+            }
+            "Architecture" => {
+                if let Some(p) = cur.as_mut() {
+                    p.architecture = Some(value.to_string());
+                }
             }
             "Version" => {
                 if let Some(p) = cur.as_mut() {
@@ -154,6 +164,7 @@ mod tests {
         let text = "\
 Package: 0ad
 Version: 0.27.0-2+b1
+Architecture: amd64
 Installed-Size: 54427
 Section: games
 Description: RTS game
@@ -162,6 +173,7 @@ Homepage: https://play0ad.com/
         let entries = parse_index(text);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "0ad");
+        assert_eq!(entries[0].architecture.as_deref(), Some("amd64"));
         assert_eq!(entries[0].version, "0.27.0-2+b1");
         assert_eq!(entries[0].size, 54427);
         assert_eq!(entries[0].section, "games");

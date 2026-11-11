@@ -76,6 +76,7 @@ import {
 import type {
   AppSettings,
   HistoryEntry,
+  ListExtensions,
   PackageDetail as PackageDetailT,
   PackageEntry,
   PackageStatus,
@@ -113,6 +114,31 @@ function StatusBadge({ status }: { status: PackageStatus }) {
       <Icon aria-hidden="true" />
       {statusLabel[status]}
     </Badge>
+  );
+}
+
+/**
+ * 候选来源与锁定标记（FR-UPG-02 / FR-UPG-03）。
+ *
+ * 只在「可升级」上出现：这两个信息都是解释「为什么它出现在这里」，
+ * 对已安装/可用行没有意义。文字标签而非只靠颜色（US-UIR-07）。
+ */
+function ExtensionBadges({ pkg }: { pkg: PackageEntry }) {
+  const { from_backports, hold } = pkg.extensions;
+  if (!from_backports && !hold) return null;
+  return (
+    <>
+      {from_backports && (
+        <Badge variant="info" title="来自 backports：apt 默认不把它当作自动升级候选">
+          backports
+        </Badge>
+      )}
+      {hold && (
+        <Badge variant="outline" title="apt-mark hold：已锁定版本，apt 不会升级它">
+          已锁定
+        </Badge>
+      )}
+    </>
   );
 }
 
@@ -163,6 +189,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   // 错误按域拆开：详情失败不得把整个列表替换成错误页（FR-ROB-03）
   const [listError, setListError] = useState<string | null>(null);
+  // 「可升级」口径是否已与 apt 对齐（FR-UPG-01）。null = 还没拿到响应
+  const [calibration, setCalibration] = useState<ListExtensions | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   /** 列表请求序号：只有最后一次请求的响应可以落地（FR-ROB-02） */
   const listSeqRef = useRef(0);
@@ -334,6 +362,7 @@ export default function App() {
         if (seq !== listSeqRef.current) return;
         setPackages(page.items);
         setTotal(page.total);
+        setCalibration(page.extensions);
         setListError(null);
       } catch (e) {
         if (seq !== listSeqRef.current) return;
@@ -864,6 +893,11 @@ export default function App() {
 
   const listReady = !loading && !listError && packages.length > 0;
 
+  // 「可升级」口径是否处于降级状态（apt 问不到）。只在可升级视图下提示——
+  // 全部/已安装 的计数不受这个口径影响，没必要拿它吓人。
+  const upgradableUncalibrated =
+    view === "upgradable" && calibration !== null && !calibration.upgradable_calibrated;
+
   // 结果集变化后重置活动项，避免索引越界或指向旧结果
   useEffect(() => {
     setActiveIndex(0);
@@ -1180,6 +1214,27 @@ export default function App() {
             </button>
           </div>
 
+          {/* 口径未校验且有结果时，列表本身仍要带警示——
+              否则用户会把版本比较的推断当成 apt 的事实。 */}
+          {!loading && !listError && upgradableUncalibrated && packages.length > 0 && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 border-b bg-warning-subtle px-4 py-2 text-xs text-warning-subtle-foreground"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1">
+                未能从 apt 校准可升级清单
+                {calibration?.calibration_error
+                  ? `（${calibration.calibration_error}）`
+                  : ""}
+                ，以下结果按版本号推断，可能偏多。
+              </span>
+            </div>
+          )}
+
           <div
             ref={parentRef}
             role={listReady ? "listbox" : undefined}
@@ -1226,12 +1281,25 @@ export default function App() {
 
             {!loading && !listError && packages.length === 0 && (
               <StatePanel
-                icon={<Search className="h-5 w-5" />}
-                title="没有匹配的包"
+                tone={upgradableUncalibrated ? "warning" : "neutral"}
+                icon={
+                  upgradableUncalibrated ? (
+                    <AlertTriangle className="h-5 w-5" />
+                  ) : (
+                    <Search className="h-5 w-5" />
+                  )
+                }
+                title={
+                  upgradableUncalibrated
+                    ? "可升级清单未能与 apt 对齐"
+                    : "没有匹配的包"
+                }
                 description={
-                  query.trim()
-                    ? `没有找到与“${query.trim()}”匹配的结果，换个关键词或切换视图试试。`
-                    : "当前视图下没有包，切换到「全部」或刷新软件源索引。"
+                  upgradableUncalibrated
+                    ? `无法从 apt 获取可升级清单（${calibration?.calibration_error ?? "原因未知"}）。当前为空不代表系统没有更新，请先刷新软件源后重试。`
+                    : query.trim()
+                      ? `没有找到与“${query.trim()}”匹配的结果，换个关键词或切换视图试试。`
+                      : "当前视图下没有包，切换到「全部」或刷新软件源索引。"
                 }
               />
             )}
@@ -1293,6 +1361,7 @@ export default function App() {
                           {pkg.summary ? ` · ${pkg.summary}` : ""}
                         </div>
                       </div>
+                      <ExtensionBadges pkg={pkg} />
                       <StatusBadge status={pkg.status} />
                     </div>
                   );
@@ -1383,8 +1452,9 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="mt-4 flex items-center gap-2">
+              <div className="mt-4 flex flex-wrap items-center gap-2">
                 <StatusBadge status={selected.status} />
+                <ExtensionBadges pkg={selected} />
                 <Badge variant="outline">{selected.section || "未分类"}</Badge>
               </div>
 
@@ -1422,6 +1492,23 @@ export default function App() {
                       />
                       <MetaItem label="分类" value={detail.entry.section || "—"} />
                       <MetaItem label="维护者" value={detail.maintainer ?? "—"} />
+                      {detail.entry.extensions.candidate_suites.length > 0 && (
+                        <MetaItem
+                          label="候选来源"
+                          value={detail.entry.extensions.candidate_suites.join(", ")}
+                          mono
+                        />
+                      )}
+                      {detail.extensions.hold !== null && (
+                        <MetaItem
+                          label="版本锁定"
+                          value={
+                            detail.extensions.hold
+                              ? "已锁定（apt-mark hold）"
+                              : "未锁定"
+                          }
+                        />
+                      )}
                       {detail.homepage && (
                         <div className="sm:col-span-2">
                           <dt className="text-xs text-muted-foreground">主页</dt>
@@ -1536,16 +1623,29 @@ export default function App() {
           </span>{" "}
           个
         </span>
-        {/* 状态不只靠颜色：圆点只作辅助，文字必须可读 */}
+        {/* 状态不只靠颜色：圆点只作辅助，文字必须可读。
+            口径未校准也算「异常」——不能点绿灯假装一切正常。 */}
         <span className="ml-auto flex items-center gap-1.5">
           <span
             aria-hidden="true"
             className={cn(
               "h-1.5 w-1.5 rounded-full",
-              loading ? "bg-warning" : listError ? "bg-destructive" : "bg-success"
+              loading
+                ? "bg-warning"
+                : listError
+                  ? "bg-destructive"
+                  : upgradableUncalibrated
+                    ? "bg-warning"
+                    : "bg-success"
             )}
           />
-          {loading ? "索引加载中" : listError ? "索引异常" : "索引就绪"}
+          {loading
+            ? "索引加载中"
+            : listError
+              ? "索引异常"
+              : upgradableUncalibrated
+                ? "可升级口径未校验"
+                : "索引就绪"}
         </span>
         {/* 后台任务入口：面板关闭后仍可从这里重新打开（不自动弹窗打扰） */}
         {liveRun && !liveRunOpen && (
@@ -1896,12 +1996,12 @@ function StatePanel({
   title: string;
   description?: string;
   action?: ReactNode;
-  tone?: "neutral" | "danger";
+  tone?: "neutral" | "warning" | "danger";
   className?: string;
 }) {
   return (
     <div
-      role={tone === "danger" ? "alert" : "status"}
+      role={tone === "neutral" ? "status" : "alert"}
       className={cn(
         "flex flex-col items-center justify-center gap-2 px-6 py-12 text-center",
         className
@@ -1913,7 +2013,9 @@ function StatePanel({
           "flex h-10 w-10 items-center justify-center rounded-full",
           tone === "danger"
             ? "bg-danger-subtle text-danger-subtle-foreground"
-            : "bg-muted text-muted-foreground"
+            : tone === "warning"
+              ? "bg-warning-subtle text-warning-subtle-foreground"
+              : "bg-muted text-muted-foreground"
         )}
       >
         {icon}

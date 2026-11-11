@@ -43,6 +43,23 @@ pub struct PackageEntry {
     pub section: String,
     /// 一行短描述（列表可展示，PRD FR-01 搜索含描述）
     pub summary: Option<String>,
+    /// apt 专有语义（候选来源 / 锁定）归入扩展字段，遵循 NFR-10
+    pub extensions: EntryExtensions,
+}
+
+/// 列表条目的发行版扩展字段（NFR-10 / FR-UPG-02 / FR-UPG-03）。
+///
+/// 刻意不进主契约：`hold` 与「候选来自哪个源」都是 apt 概念，
+/// 换成其他包管理器这套字段没有对应物。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EntryExtensions {
+    /// 候选版本来源 suite 列表（apt 输出 `<name>/<suite>` 的 suite 部分）；
+    /// 无候选或口径未校验时为空
+    pub candidate_suites: Vec<String>,
+    /// 候选仅来自「默认不作为升级候选」的源（如 Debian backports）
+    pub from_backports: bool,
+    /// 是否被 `apt-mark hold` 锁定
+    pub hold: bool,
 }
 
 /// 包详情（DATA-02），详情页按需拉取
@@ -113,6 +130,21 @@ pub struct Page<T> {
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
+    /// 列表级发行版扩展（NFR-10）：可升级口径的校验状态
+    pub extensions: ListExtensions,
+}
+
+/// 列表级扩展字段：说明这一份列表的数据可信度。
+///
+/// 仅用于「可升级」口径。`upgradable_calibrated == false` 时，
+/// UI **必须**显式提示口径未校验，不得把版本比较的结果当作事实。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ListExtensions {
+    /// 「可升级」是否已用 apt 自身口径校准。
+    /// true = status 由 `apt list --upgradable` 决定；false = 降级为索引内版本比较。
+    pub upgradable_calibrated: bool,
+    /// 未校准的原因（人类可读）；已校准时为 None
+    pub calibration_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

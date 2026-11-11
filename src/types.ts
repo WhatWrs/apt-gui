@@ -15,6 +15,18 @@ export interface PackageEntry {
   size: number;
   section: string;
   summary: string | null;
+  /** apt 专有语义（对齐 model::EntryExtensions） */
+  extensions: EntryExtensions;
+}
+
+/// 列表条目的 apt 扩展字段（对齐 model::EntryExtensions）
+export interface EntryExtensions {
+  /** 候选版本来源 suite 列表；无候选或口径未校验时为空 */
+  candidate_suites: string[];
+  /** 候选仅来自「默认不作为升级候选」的源（如 Debian backports） */
+  from_backports: boolean;
+  /** 是否被 apt-mark hold 锁定 */
+  hold: boolean;
 }
 
 /// 分页结果（对齐 model::Page）
@@ -23,6 +35,16 @@ export interface Page<T> {
   total: number;
   offset: number;
   limit: number;
+  /** 列表级扩展：可升级口径的校验状态（对齐 model::ListExtensions） */
+  extensions: ListExtensions;
+}
+
+/// 列表级扩展（对齐 model::ListExtensions）
+export interface ListExtensions {
+  /** true = 「可升级」已用 apt 自身口径校准；false = 降级为版本比较 */
+  upgradable_calibrated: boolean;
+  /** 未校准原因，已校准时为 null */
+  calibration_error: string | null;
 }
 
 /// apt 专有扩展字段（对齐 model::DetailExtensions）

@@ -1,6 +1,7 @@
 use tauri::Manager;
 
 pub mod apt_backend;
+pub mod apt_query;
 pub mod audit;
 pub mod backend;
 pub mod commands;

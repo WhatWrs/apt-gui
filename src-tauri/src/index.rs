@@ -7,19 +7,28 @@
 //! 归并规则（生成 PackageStatus）：
 //! - 只在 lists 出现  → Available
 //! - 只在 status 出现 → Installed（本机 deb 等 lists 外的包）
-//! - 两者都有，版本不同 → Upgradable
+//! - 两者都有，版本不同 → Upgradable（**初判**，随后由 apt 口径覆盖）
 //! - 两者都有，版本相同 → Installed
 //!
-//! 版本比较：用 [`deb_ver_cmp`] 实现 Debian 版本序（epoch/upstream/revision），
-//! 判"候选版本 > 已安装版本"才 Upgradable。不可用字符串不等——
-//! 多源同名包、epoch、`~` pre-release 等都会造成误判（见 vlc-bin 事故）。
+//! 两级判定（FR-UPG-01）：
+//! 1. 构建期用 [`deb_ver_cmp`] 做初判，保证即使拿不到 apt 也有可用结果；
+//! 2. 构建完成后由 [`PackageIndex::apply_apt_query`] 用 `apt list --upgradable`
+//!    的结果**覆盖**初判。apt 是唯一权威——它懂 `NotAutomatic`、pin、hold，
+//!    这些策略不是版本号能算出来的。
+//!
+//! 校准失败时调用 [`PackageIndex::mark_uncalibrated`]，列表会带上
+//! `upgradable_calibrated = false`，UI 必须显式提示口径未校验。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::apt_query::{AptQuery, UpgradableItem};
 use crate::backend::ViewFilter;
-use crate::model::{DetailExtensions, PackageDetail, PackageEntry, PackageStatus, Page};
+use crate::model::{
+    DetailExtensions, EntryExtensions, ListExtensions, PackageDetail, PackageEntry, PackageStatus,
+    Page,
+};
 use crate::parser::{parse_index, RawPackage};
 
 /// 一条合并后的包记录（内部表示）
@@ -27,6 +36,11 @@ use crate::parser::{parse_index, RawPackage};
 struct IndexEntry {
     entry: PackageEntry,
     raw: RawPackage,
+    /// 已安装版本，按架构（`arch → version`）。
+    ///
+    /// dpkg 允许同名包多架构共存（amd64 + i386）。判定可升级时必须用
+    /// **同架构**的已安装版本去比，不能拿 amd64 的候选去比 i386 的已装版本。
+    installed_by_arch: HashMap<String, String>,
 }
 
 /// 读路径索引：一次构建，运行期只读查询
@@ -35,6 +49,8 @@ pub struct PackageIndex {
     by_name: HashMap<String, IndexEntry>,
     /// 所有条目（保持插入序，供列表遍历）
     all: Vec<IndexEntry>,
+    /// 可升级口径的校验状态，随每次 search 一并返回
+    calibration: ListExtensions,
 }
 
 impl PackageIndex {
@@ -46,15 +62,25 @@ impl PackageIndex {
     ) -> Result<Self, String> {
         let installed = read_status(status_path);
         let available = read_lists(lists_dir, arch);
-        Ok(Self::merge(installed, available))
+        Ok(Self::merge(installed, available, Some(arch)))
     }
 
     /// 从已解析的原始记录构建（供测试注入合成数据）
     pub fn from_raw(status: Vec<RawPackage>, lists: Vec<RawPackage>) -> Self {
-        Self::merge(status, lists)
+        Self::merge(status, lists, None)
     }
 
-    fn merge(installed: Vec<RawPackage>, lists: Vec<RawPackage>) -> Self {
+    /// 指定本机架构构建（供多架构测试验证同架构比较）
+    #[cfg(test)]
+    pub fn from_raw_arch(status: Vec<RawPackage>, lists: Vec<RawPackage>, arch: &str) -> Self {
+        Self::merge(status, lists, Some(arch))
+    }
+
+    fn merge(
+        installed: Vec<RawPackage>,
+        lists: Vec<RawPackage>,
+        primary_arch: Option<&str>,
+    ) -> Self {
         let mut by_name: HashMap<String, IndexEntry> =
             HashMap::with_capacity(installed.len().max(lists.len()));
 
@@ -72,27 +98,41 @@ impl PackageIndex {
                 size: raw.size,
                 section: raw.section.clone(),
                 summary: raw.summary.clone(),
+                extensions: EntryExtensions::default(),
             };
-            by_name.insert(raw.name.clone(), IndexEntry { entry, raw });
+            by_name.insert(
+                raw.name.clone(),
+                IndexEntry {
+                    entry,
+                    raw,
+                    installed_by_arch: HashMap::new(),
+                },
+            );
         }
 
         // 再灌入已安装包，归并 status 与 installed_version
         for raw in installed {
             // 已安装版本：status 文件经 read_status 已把 Version 移入 installed_version
             let installed_ver = raw.installed_version.clone().unwrap_or_default();
+            let arch = raw.architecture.clone().unwrap_or_default();
             if let Some(idx) = by_name.get_mut(&raw.name) {
-                // lists 里也有 → 用 Debian 版本序判定是否可升级：
-                // 候选版本 > 已安装版本 才 Upgradable；否则（含相等、候选更旧）Installed。
-                // 不能用字符串相等——多源同名包、epoch/符号差异都会误判（见 vlc-bin 事故）。
-                let upgradable =
-                    !installed_ver.is_empty() && deb_ver_cmp(&idx.entry.version, &installed_ver) == Ordering::Greater;
-                let status = if upgradable {
-                    PackageStatus::Upgradable
-                } else {
-                    PackageStatus::Installed
+                if !installed_ver.is_empty() {
+                    idx.installed_by_arch.insert(arch, installed_ver);
+                }
+                idx.entry.installed_version =
+                    Some(display_installed(&idx.installed_by_arch, primary_arch));
+                // 初判：只在**同架构**上比版本。跨架构候选不参与——否则
+                // 一个只装了 i386 的包会被 amd64 的候选误判为可升级。
+                // 注意这只是初判，构建完成后 apt 口径会覆盖它。
+                idx.entry.status = match comparable_installed(&idx.installed_by_arch, primary_arch) {
+                    Some(iv)
+                        if !iv.is_empty()
+                            && deb_ver_cmp(&idx.entry.version, &iv) == Ordering::Greater =>
+                    {
+                        PackageStatus::Upgradable
+                    }
+                    _ => PackageStatus::Installed,
                 };
-                idx.entry.status = status;
-                idx.entry.installed_version = Some(installed_ver);
                 // 已装版本的依赖更贴近实际安装态，覆盖 lists 的候选版本依赖
                 //（用于详情页 depends 与反向依赖计算）
                 if raw.depends.is_some() {
@@ -103,6 +143,10 @@ impl PackageIndex {
                 }
             } else {
                 // 只在 status（lists 外的本机包）
+                let mut installed_by_arch = HashMap::new();
+                if !installed_ver.is_empty() {
+                    installed_by_arch.insert(arch, installed_ver.clone());
+                }
                 let entry = PackageEntry {
                     name: raw.name.clone(),
                     version: installed_ver.clone(),
@@ -111,13 +155,142 @@ impl PackageIndex {
                     size: raw.size,
                     section: raw.section.clone(),
                     summary: raw.summary.clone(),
+                    extensions: EntryExtensions::default(),
                 };
-                by_name.insert(raw.name.clone(), IndexEntry { entry, raw });
+                by_name.insert(
+                    raw.name.clone(),
+                    IndexEntry {
+                        entry,
+                        raw,
+                        installed_by_arch,
+                    },
+                );
             }
         }
 
         let all: Vec<IndexEntry> = by_name.values().cloned().collect();
-        Self { by_name, all }
+        Self {
+            by_name,
+            all,
+            calibration: ListExtensions::default(),
+        }
+    }
+
+    /// 用 apt 的口径覆盖「可升级」判定（FR-UPG-01）。
+    ///
+    /// apt 是唯一权威。顺序很关键：先把版本比较得出的 Upgradable 全部清掉，
+    /// 再按 apt 的集合重新标记。这样「版本号看着新、但 apt 因 pin/hold 不认」的包
+    /// 不会漏网——这正是 238 vs 3 那类偏差的另一半来源。
+    pub fn apply_apt_query(&mut self, query: &AptQuery) {
+        let held: HashSet<&str> = query.held.iter().map(String::as_str).collect();
+
+        // 1) 清掉旧口径与旧标签
+        for idx in self.by_name.values_mut() {
+            if idx.entry.installed_version.is_some() {
+                idx.entry.status = PackageStatus::Installed;
+            }
+            idx.entry.extensions = EntryExtensions::default();
+        }
+
+        // 2) 以 apt 的集合为准
+        for item in &query.upgradable {
+            let from_backports = item.from_non_automatic_source(&query.suite_traits);
+            let suites: Vec<String> = item
+                .suite
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if let Some(idx) = self.by_name.get_mut(&item.name) {
+                idx.entry.status = PackageStatus::Upgradable;
+                if !item.candidate_version.is_empty() {
+                    idx.entry.version = item.candidate_version.clone();
+                }
+                if !item.installed_version.is_empty() {
+                    idx.installed_by_arch
+                        .insert(item.arch.clone(), item.installed_version.clone());
+                    idx.entry.installed_version = Some(item.installed_version.clone());
+                }
+                idx.entry.extensions.candidate_suites = suites;
+                idx.entry.extensions.from_backports = from_backports;
+            } else {
+                // apt 认识、索引里却没有（该源的 Packages 没被读到，或包只存在于
+                // 别的架构索引）。补一条，宁可多一行，也不让「可升级」数量和 apt 对不上。
+                self.by_name.insert(
+                    item.name.clone(),
+                    Self::entry_from_apt_item(item, suites, from_backports),
+                );
+            }
+        }
+
+        // 3) hold 标记（apt-mark showhold 是唯一来源）
+        for idx in self.by_name.values_mut() {
+            idx.entry.extensions.hold = held.contains(idx.entry.name.as_str());
+        }
+
+        self.all = self.by_name.values().cloned().collect();
+        self.calibration = ListExtensions {
+            upgradable_calibrated: true,
+            calibration_error: None,
+        };
+    }
+
+    /// 标记本次构建未能与 apt 对齐。
+    ///
+    /// 状态退回索引内的版本比较结果，但列表会带上未校验标志——UI 必须
+    /// 显式提示，不得把这种结果当成 apt 的事实展示。
+    pub fn mark_uncalibrated(&mut self, reason: impl Into<String>) {
+        self.calibration = ListExtensions {
+            upgradable_calibrated: false,
+            calibration_error: Some(reason.into()),
+        };
+    }
+
+    /// 可升级口径是否已与 apt 对齐
+    pub fn is_calibrated(&self) -> bool {
+        self.calibration.upgradable_calibrated
+    }
+
+    /// 由 apt 记录补一条索引条目
+    fn entry_from_apt_item(
+        item: &UpgradableItem,
+        suites: Vec<String>,
+        from_backports: bool,
+    ) -> IndexEntry {
+        let entry = PackageEntry {
+            name: item.name.clone(),
+            version: item.candidate_version.clone(),
+            installed_version: Some(item.installed_version.clone()),
+            status: PackageStatus::Upgradable,
+            size: 0,
+            section: String::new(),
+            summary: None,
+            extensions: EntryExtensions {
+                candidate_suites: suites,
+                from_backports,
+                hold: false,
+            },
+        };
+        let mut installed_by_arch = HashMap::new();
+        installed_by_arch.insert(item.arch.clone(), item.installed_version.clone());
+        IndexEntry {
+            entry,
+            raw: RawPackage {
+                name: item.name.clone(),
+                architecture: Some(item.arch.clone()),
+                version: item.candidate_version.clone(),
+                installed_version: Some(item.installed_version.clone()),
+                raw_status: Some("install ok installed".to_string()),
+                size: 0,
+                section: String::new(),
+                summary: None,
+                maintainer: None,
+                homepage: None,
+                depends: None,
+            },
+            installed_by_arch,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -168,6 +341,7 @@ impl PackageIndex {
             total,
             offset,
             limit,
+            extensions: self.calibration.clone(),
         }
     }
 
@@ -179,10 +353,14 @@ impl PackageIndex {
         let depends = split_depends(idx.raw.depends.as_deref());
         let reverse_depends = self.compute_reverse_depends(name);
 
-        // M1 阶段 hold/auto_marked 尚未解析（需读 /var/lib/apt/extended_states），
-        // 留空。完整实现属后续增强。
+        // hold 来自 apt 口径校准；口径未校验时无法断言，返回 None 而不是 false。
+        // auto_marked 仍需读 /var/lib/apt/extended_states，暂留空。
         let extensions = DetailExtensions {
-            hold: None,
+            hold: if self.calibration.upgradable_calibrated {
+                Some(idx.entry.extensions.hold)
+            } else {
+                None
+            },
             auto_marked: None,
         };
 
@@ -240,6 +418,37 @@ fn split_depends(raw: Option<&str>) -> Vec<String> {
         })
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// 展示用的已安装版本：优先本机架构，否则按架构名排序取第一个（保证确定性）。
+fn display_installed(by_arch: &HashMap<String, String>, primary: Option<&str>) -> String {
+    if let Some(p) = primary {
+        if let Some(v) = by_arch.get(p) {
+            return v.clone();
+        }
+    }
+    by_arch
+        .iter()
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// 可参与「候选版本比较」的已安装版本。
+///
+/// 指定了本机架构却只装了别的架构时返回 `None`——跨架构的候选不能拿来
+/// 判可升级。`primary` 为 `None`（测试/未知环境）时才退化为任取一个。
+fn comparable_installed(
+    by_arch: &HashMap<String, String>,
+    primary: Option<&str>,
+) -> Option<String> {
+    match primary {
+        Some(p) => by_arch.get(p).cloned(),
+        None => by_arch
+            .iter()
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, v)| v.clone()),
+    }
 }
 
 /// 读取 dpkg status 文件（即时，体量小）
@@ -431,10 +640,16 @@ fn read_lists(lists_dir: &str, arch: &str) -> Vec<RawPackage> {
 mod tests {
     use super::*;
 
-    /// 构造一个 lists 的原始包
+    /// 构造一个 lists 的原始包（默认 amd64）
     fn list_pkg(name: &str, ver: &str, summary: &str) -> RawPackage {
+        list_pkg_arch(name, ver, "amd64", summary)
+    }
+
+    /// 构造一个 lists 的原始包（指定架构）
+    fn list_pkg_arch(name: &str, ver: &str, arch: &str, summary: &str) -> RawPackage {
         RawPackage {
             name: name.to_string(),
+            architecture: Some(arch.to_string()),
             version: ver.to_string(),
             installed_version: None,
             raw_status: None,
@@ -447,10 +662,16 @@ mod tests {
         }
     }
 
-    /// 构造一个 status 的原始包
+    /// 构造一个 status 的原始包（默认 amd64）
     fn status_pkg(name: &str, ver: &str, deps: Option<&str>) -> RawPackage {
+        status_pkg_arch(name, ver, "amd64", deps)
+    }
+
+    /// 构造一个 status 的原始包（指定架构）
+    fn status_pkg_arch(name: &str, ver: &str, arch: &str, deps: Option<&str>) -> RawPackage {
         RawPackage {
             name: name.to_string(),
+            architecture: Some(arch.to_string()),
             version: ver.to_string(),
             installed_version: Some(ver.to_string()),
             raw_status: Some("install ok installed".to_string()),
@@ -460,6 +681,16 @@ mod tests {
             maintainer: Some("Maintainer <m@e.com>".to_string()),
             homepage: None,
             depends: deps.map(|s| s.to_string()),
+        }
+    }
+
+    fn apt_item(name: &str, suite: &str, cand: &str, inst: &str) -> UpgradableItem {
+        UpgradableItem {
+            name: name.to_string(),
+            arch: "amd64".to_string(),
+            suite: suite.to_string(),
+            candidate_version: cand.to_string(),
+            installed_version: inst.to_string(),
         }
     }
 
@@ -577,5 +808,156 @@ mod tests {
             vec!["a", "b", "d"]
         );
         assert_eq!(split_depends(None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn apt_query_overrides_version_comparison() {
+        // 版本号看着可升级，但 apt 不认（如 pin 压住）→ 不得显示为可升级
+        let lists = vec![
+            list_pkg("pinned", "2.0", "P"),
+            list_pkg("real", "2.0", "R"),
+        ];
+        let status = vec![
+            status_pkg("pinned", "1.0", None),
+            status_pkg("real", "1.0", None),
+        ];
+        let mut idx = PackageIndex::from_raw(status, lists);
+        // 初判：两个都可升级
+        assert_eq!(idx.search("", ViewFilter::Upgradable, 0, 10).total, 2);
+
+        let query = AptQuery {
+            upgradable: vec![apt_item("real", "stable", "2.0", "1.0")],
+            held: vec![],
+            suite_traits: HashMap::new(),
+        };
+        idx.apply_apt_query(&query);
+
+        let up = idx.search("", ViewFilter::Upgradable, 0, 10);
+        assert_eq!(up.total, 1);
+        assert_eq!(up.items[0].name, "real");
+        assert_eq!(up.extensions.upgradable_calibrated, true);
+        assert_eq!(
+            idx.detail("pinned").unwrap().entry.status,
+            PackageStatus::Installed
+        );
+    }
+
+    #[test]
+    fn apt_query_does_not_invent_upgrades() {
+        // 旧口径的经典偏差：backports 里版本更高，但 apt 不把它当候选。
+        // 只要 apt 集合里没有，就不得出现在「可升级」。
+        let lists = vec![list_pkg("bpo", "2.0~bpo13+1", "B")];
+        let status = vec![status_pkg("bpo", "1.0", None)];
+        let mut idx = PackageIndex::from_raw(status, lists);
+        assert_eq!(idx.search("", ViewFilter::Upgradable, 0, 10).total, 1);
+
+        idx.apply_apt_query(&AptQuery::default());
+        assert_eq!(idx.search("", ViewFilter::Upgradable, 0, 10).total, 0);
+    }
+
+    #[test]
+    fn apt_query_marks_backports_suites_and_hold() {
+        let lists = vec![
+            list_pkg("plain", "2.0", "P"),
+            list_pkg("bpo", "2.0", "B"),
+            list_pkg("locked", "2.0", "L"),
+        ];
+        let status = vec![
+            status_pkg("plain", "1.0", None),
+            status_pkg("bpo", "1.0", None),
+            status_pkg("locked", "1.0", None),
+        ];
+        let mut idx = PackageIndex::from_raw(status, lists);
+
+        let mut traits = HashMap::new();
+        traits.insert("stable-backports".to_string(), true); // 非自动源
+        traits.insert("stable".to_string(), false);
+
+        let query = AptQuery {
+            upgradable: vec![
+                apt_item("plain", "stable", "2.0", "1.0"),
+                apt_item("bpo", "stable-backports", "2.0", "1.0"),
+                apt_item("locked", "stable", "2.0", "1.0"),
+            ],
+            held: vec!["locked".to_string()],
+            suite_traits: traits,
+        };
+        idx.apply_apt_query(&query);
+
+        let plain = idx.detail("plain").unwrap();
+        assert_eq!(plain.entry.extensions.candidate_suites, vec!["stable"]);
+        assert!(!plain.entry.extensions.from_backports);
+        assert!(!plain.entry.extensions.hold);
+
+        let bpo = idx.detail("bpo").unwrap();
+        assert!(bpo.entry.extensions.from_backports);
+        assert_eq!(bpo.entry.extensions.candidate_suites, vec!["stable-backports"]);
+
+        // 锁定包仍在 apt 的可升级集合里，但必须带 hold 标记
+        let locked = idx.detail("locked").unwrap();
+        assert_eq!(locked.entry.status, PackageStatus::Upgradable);
+        assert!(locked.entry.extensions.hold);
+        assert_eq!(locked.extensions.hold, Some(true));
+    }
+
+    #[test]
+    fn apt_query_adds_entry_missing_from_index() {
+        // apt 认识但索引没读到 → 补一行，保证「可升级」数量与 apt 一致
+        let mut idx = PackageIndex::from_raw(vec![], vec![]);
+        idx.apply_apt_query(&AptQuery {
+            upgradable: vec![apt_item("ghost", "stable", "2.0", "1.0")],
+            held: vec![],
+            suite_traits: HashMap::new(),
+        });
+        let up = idx.search("", ViewFilter::Upgradable, 0, 10);
+        assert_eq!(up.total, 1);
+        assert_eq!(up.items[0].name, "ghost");
+        assert_eq!(up.items[0].installed_version.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn uncalibrated_state_is_reported_per_page() {
+        let lists = vec![list_pkg("aaa", "2.0", "A")];
+        let status = vec![status_pkg("aaa", "1.0", None)];
+        let mut idx = PackageIndex::from_raw(status, lists);
+        idx.mark_uncalibrated("apt 不可用");
+
+        let page = idx.search("", ViewFilter::Upgradable, 0, 10);
+        assert!(!page.extensions.upgradable_calibrated);
+        assert_eq!(
+            page.extensions.calibration_error.as_deref(),
+            Some("apt 不可用")
+        );
+        // 降级口径仍然给出结果（不是空列表冒充"没有更新"）
+        assert_eq!(page.total, 1);
+        // 口径未校验时，详情不得断言 hold=false
+        assert_eq!(idx.detail("aaa").unwrap().extensions.hold, None);
+    }
+
+    #[test]
+    fn multi_arch_uses_same_arch_for_comparison() {
+        // 已装 amd64 1.0 + i386 1.0，候选 amd64 2.0 → 同架构，可升级
+        let lists = vec![list_pkg_arch("libfoo", "2.0", "amd64", "F")];
+        let status = vec![
+            status_pkg_arch("libfoo", "1.0", "amd64", None),
+            status_pkg_arch("libfoo", "1.0", "i386", None),
+        ];
+        let idx = PackageIndex::from_raw_arch(status, lists, "amd64");
+        assert_eq!(
+            idx.detail("libfoo").unwrap().entry.status,
+            PackageStatus::Upgradable
+        );
+    }
+
+    #[test]
+    fn multi_arch_does_not_compare_across_architectures() {
+        // 只装了 i386，候选只有 amd64 → 不得跨架构判为可升级
+        let lists = vec![list_pkg_arch("libfoo", "2.0", "amd64", "F")];
+        let status = vec![status_pkg_arch("libfoo", "1.0", "i386", None)];
+        let idx = PackageIndex::from_raw_arch(status, lists, "amd64");
+        let entry = &idx.detail("libfoo").unwrap().entry;
+        assert_eq!(entry.status, PackageStatus::Installed);
+        // 展示的已装版本仍必须是真实的 i386 版本
+        assert_eq!(entry.installed_version.as_deref(), Some("1.0"));
     }
 }
