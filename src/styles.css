@@ -1,7 +1,15 @@
 @import "tailwindcss";
-@import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+
+/* 通知条目的进出场由 sonner 运行时注入的样式驱动，删项目里的类名关不掉。
+   这里沿用 sonner 自带 prefers-reduced-motion 的写法强制关闭；
+   只作用于条目与容器本身，不波及子元素中的加载转圈（需求保留项）。 */
+[data-sonner-toast],
+[data-sonner-toaster] {
+  transition: none !important;
+  animation: none !important;
+}
 
 @custom-variant dark (&:is(.dark *));
 

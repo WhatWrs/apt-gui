@@ -33,21 +33,17 @@ function DialogClose({
 
 function DialogOverlay({
   className,
-  animated = true,
   blurred = true,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Overlay> & {
-  animated?: boolean
   blurred?: boolean
 }) {
   return (
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
       className={cn(
-        "fixed inset-0 isolate z-50 bg-black/30 duration-100",
+        "fixed inset-0 isolate z-50 bg-black/30",
         blurred && "supports-backdrop-filter:backdrop-blur-xs",
-        animated &&
-          "data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}
@@ -59,25 +55,20 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
-  animated = true,
   blurredOverlay = true,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
-  /** 关闭进场/退场动画（WebKitGTK 下个别弹窗会整框闪） */
-  animated?: boolean
-  /** 关闭遮罩背景模糊（同上，避免整帧重绘） */
+  /** 关闭遮罩背景模糊（避免整帧重绘） */
   blurredOverlay?: boolean
 }) {
   return (
     <DialogPortal>
-      <DialogOverlay animated={animated} blurred={blurredOverlay} />
+      <DialogOverlay blurred={blurredOverlay} />
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground shadow-xl ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm",
-          animated &&
-            "data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground shadow-xl ring-1 ring-foreground/10 outline-none sm:max-w-sm",
           className
         )}
         {...props}

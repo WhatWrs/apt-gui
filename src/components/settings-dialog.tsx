@@ -81,9 +81,7 @@ export function SettingsDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         className="sm:max-w-md"
-        // WebKitGTK 下本弹窗会出现整框闪动：关闭进场缩放动画与遮罩模糊，
-        // 只影响这一个弹窗，其它 Dialog 行为不变。
-        animated={false}
+        // WebKitGTK 下本弹窗曾出现整框闪动：保留关闭遮罩模糊的处理。
         blurredOverlay={false}
       >
         <DialogHeader>
