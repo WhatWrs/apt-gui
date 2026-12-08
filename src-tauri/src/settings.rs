@@ -26,6 +26,9 @@ pub struct AppSettings {
     /// 初始视图：all | installed | upgradable
     #[serde(default = "default_view")]
     pub default_view: String,
+    /// F4：授权保持时长（整分钟，0 = 每次询问）。上限 5 由 polkit 126 决定。
+    #[serde(default)]
+    pub auth_keep_minutes: u8,
 }
 
 fn default_view() -> String {
@@ -36,6 +39,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             default_view: default_view(),
+            auth_keep_minutes: 0,
         }
     }
 }
@@ -98,6 +102,7 @@ mod tests {
         let store = SettingsStore::new(temp_dir("missing"));
         let s = store.load();
         assert_eq!(s.default_view, "upgradable");
+        assert_eq!(s.auth_keep_minutes, 0);
     }
 
     #[test]
@@ -106,9 +111,11 @@ mod tests {
         let store = SettingsStore::new(dir.clone());
         let mut s = AppSettings::default();
         s.default_view = "installed".into();
+        s.auth_keep_minutes = 3;
         store.save(&s).expect("save 应成功");
         let loaded = store.load();
         assert_eq!(loaded.default_view, "installed");
+        assert_eq!(loaded.auth_keep_minutes, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

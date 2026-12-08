@@ -75,6 +75,16 @@ export function applyTransaction(
   return invoke<Transaction>("apply_transaction", { txn, runId });
 }
 
+/// F3：锁定/解除锁定单个包（apt-mark hold/unhold，走同一套提权与实时输出）
+export function setPackageHold(
+  name: string,
+  hold: boolean,
+  runId: string
+): Promise<boolean | null> {
+  // null = 命令执行成功，但执行后复核不可用；界面应显示「暂无法确认」
+  return invoke<boolean | null>("set_package_hold", { name, hold, runId });
+}
+
 /// IF-05：刷新包索引（FR-10，逐源返回结果）
 export function refreshLists(runId: string): Promise<SourceRefresh[]> {
   return invoke<SourceRefresh[]>("refresh_lists", { runId });

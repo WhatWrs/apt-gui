@@ -12,7 +12,7 @@
 //! 失败语义（对应系分 §8）：返回 `AptQueryOutcome::Unavailable`，由调用方降级到
 //! 旧口径并**显式标注口径未校验**，绝不返回空集合冒充「没有可升级项」。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -93,7 +93,7 @@ pub fn query_system(lists_dir: &str) -> AptQueryOutcome {
     };
 
     // hold 只是附加信息，失败不致命：降级为空集合，不阻断可升级口径
-    let held = run_apt(&["mark", "showhold"])
+    let held = run_apt_mark(&["showhold"])
         .map(|out| parse_hold(&out))
         .unwrap_or_default();
 
@@ -104,19 +104,40 @@ pub fn query_system(lists_dir: &str) -> AptQueryOutcome {
     })
 }
 
+/// 读取当前被 `apt-mark hold` 锁定的包（只读、零提权）。
+///
+/// F3 的 hold/unhold 执行后用它复核真实结果：apt-mark 对「匹配不到」也可能
+/// 返回 0，只看退出码会把「什么都没做」当成成功。
+pub fn held_packages() -> Result<HashSet<String>, String> {
+    let out = run_apt_mark(&["showhold"])?;
+    Ok(parse_hold(&out).into_iter().collect())
+}
+
 /// 跑一条 apt 子命令：数组传参（禁 shell）、`LC_ALL=C`、stdin 关闭、带超时。
 ///
 /// 只用 stdout。apt 会往 stderr 打
 /// `WARNING: apt does not have a stable CLI interface.`，那是噪音不是失败。
 fn run_apt(args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("apt")
+    run_command("apt", args)
+}
+
+/// 跑 `apt-mark`。
+///
+/// 注意：`apt-mark` 是独立二进制，`apt mark` 不是合法子命令
+/// （`apt mark showhold` 会以「无效的操作 mark」退出 100）。
+fn run_apt_mark(args: &[&str]) -> Result<String, String> {
+    run_command("apt-mark", args)
+}
+
+fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("无法启动 apt：{e}"))?;
+        .map_err(|e| format!("无法启动 {program}：{e}"))?;
 
     // 必须在等待的同时排空 stdout。管道缓冲区只有 64KB，输出超限时 apt 会
     // 阻塞在 write 上永远不退出，轮询 try_wait 的写法会一直等到超时。
@@ -138,17 +159,17 @@ fn run_apt(args: &[&str]) -> Result<String, String> {
                     .map_err(|_| "读取 apt 输出的线程异常退出".to_string())?
                     .map_err(|e| format!("读取 apt 输出失败：{e}"))?;
                 if !status.success() {
-                    return Err(format!("apt {} 退出码 {status}", args.join(" ")));
+                    return Err(format!("{program} {} 退出码 {status}", args.join(" ")));
                 }
                 return String::from_utf8(bytes)
-                    .map_err(|e| format!("apt 输出不是 UTF-8：{e}"));
+                    .map_err(|e| format!("{program} 输出不是 UTF-8：{e}"));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "apt {} 超过 {}s 未返回",
+                        "{program} {} 超过 {}s 未返回",
                         args.join(" "),
                         APT_TIMEOUT.as_secs()
                     ));
@@ -158,7 +179,7 @@ fn run_apt(args: &[&str]) -> Result<String, String> {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("等待 apt 失败：{e}"));
+                return Err(format!("等待 {program} 失败：{e}"));
             }
         }
     }
@@ -354,6 +375,16 @@ mod tests {
     fn parse_hold_lines() {
         assert_eq!(parse_hold("foo\nbar\n\n"), vec!["foo", "bar"]);
         assert!(parse_hold("").is_empty());
+    }
+
+    /// 真实 apt-mark 冒烟：确认调用的是独立二进制 `apt-mark`，不是
+    /// `apt mark`（后者会以「无效的操作 mark」退出 100）。
+    /// 默认忽略，手动执行：`cargo test --offline held_packages_uses_real_apt_mark -- --ignored`
+    #[test]
+    #[ignore = "需要真实 apt-mark（Debian 系统）"]
+    fn held_packages_uses_real_apt_mark() {
+        let held = held_packages().expect("apt-mark showhold 应能执行并返回包名");
+        eprintln!("当前 hold 包数量: {}", held.len());
     }
 
     #[test]

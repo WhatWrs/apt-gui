@@ -247,6 +247,18 @@ impl PackageIndex {
         };
     }
 
+    /// 只应用 hold 标记，不依赖「可升级」口径校准。
+    ///
+    /// `apt list --upgradable` 失败时仍可用 `apt-mark showhold` 得到锁定状态。
+    /// 列表行必须在这种情况下也能显示锁标记；详情是否断言 hold 仍由
+    /// `calibration.upgradable_calibrated` 决定。
+    pub fn apply_held(&mut self, held: &HashSet<String>) {
+        for idx in self.by_name.values_mut() {
+            idx.entry.extensions.hold = held.contains(idx.entry.name.as_str());
+        }
+        self.all = self.by_name.values().cloned().collect();
+    }
+
     /// 可升级口径是否已与 apt 对齐
     pub fn is_calibrated(&self) -> bool {
         self.calibration.upgradable_calibrated
@@ -932,6 +944,21 @@ mod tests {
         assert_eq!(page.total, 1);
         // 口径未校验时，详情不得断言 hold=false
         assert_eq!(idx.detail("aaa").unwrap().extensions.hold, None);
+    }
+
+    #[test]
+    fn uncalibrated_index_still_marks_held_packages_for_list() {
+        // apt list --upgradable 失败时，hold 仍来自独立的 apt-mark 查询。
+        // 列表行必须能看到锁标记；详情继续保守返回 None。
+        let status = vec![status_pkg("locked", "1.0", None)];
+        let mut idx = PackageIndex::from_raw(status, vec![]);
+        idx.mark_uncalibrated("apt 不可用");
+        idx.apply_held(&HashSet::from(["locked".to_string()]));
+
+        let page = idx.search("", ViewFilter::All, 0, 10);
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].extensions.hold);
+        assert_eq!(idx.detail("locked").unwrap().extensions.hold, None);
     }
 
     #[test]

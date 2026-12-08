@@ -36,6 +36,9 @@ const ALLOWED_OPS: &[&str] = &[
     "autoremove",
     "clean",
     "update",
+    // F3：版本锁定（helper 侧走 apt-mark）
+    "hold",
+    "unhold",
 ];
 
 fn is_allowed_op(op: &str) -> bool {
@@ -52,22 +55,25 @@ fn helper_path() -> String {
             return p;
         }
     }
-    // 开发期默认相对路径：target 里同目录的 helper（cargo build 产物相邻）。
-    // 打包时由安装脚本写入正确绝对路径。
-    let exe = std::env::current_exe().ok();
-    if let Some(dir) = exe.and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let candidate = dir.join("apt-gui-helper");
-        if candidate.exists() {
-            return candidate.to_string_lossy().to_string();
-        }
-    }
-    // 打包安装路径
+    // 优先使用安装路径。polkit 的 action 是按 `exec.path` 注解**精确匹配**的：
+    // 只有实际调用 /usr/libexec/apt-gui-helper，才能命中
+    // org.aptgui.manage-packages 并拿到 auth_admin_keep（F4）。
+    // 若改用 target 里的同名副本，pkexec 会退回通用 action，保持时长永远不生效。
     for p in [
         "/usr/libexec/apt-gui-helper",
         "/usr/lib/apt-gui/apt-gui-helper",
     ] {
         if std::path::Path::new(p).exists() {
             return p.to_string();
+        }
+    }
+    // 未安装时的开发期兜底：target 里同目录的 helper（cargo build 产物相邻）。
+    // 这条路径不会命中上面的 polkit action，只用于本地联调提权流程本身。
+    let exe = std::env::current_exe().ok();
+    if let Some(dir) = exe.and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let candidate = dir.join("apt-gui-helper");
+        if candidate.exists() {
+            return candidate.to_string_lossy().to_string();
         }
     }
     // 兜底：让 pkexec 去 PATH 里找（安装脚本会把它放进 /usr/bin）

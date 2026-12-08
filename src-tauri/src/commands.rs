@@ -15,6 +15,7 @@ use crate::model::{
     BrokenReport, FileOwners, HistoryEntry, PackageDetail, PackageEntry, PackageFiles, Page,
     SourceRefresh, Transaction, TxnOp, WriteError,
 };
+use crate::polkit_session::Retention;
 use crate::settings::{AppSettings, SettingsStore};
 
 /// 实时输出事件名（FR-07 / FLOW-01，Rust emit `txn://output` → UI 逐行滚动显示）
@@ -345,6 +346,35 @@ pub async fn apply_transaction(
     .map_err(|e| WriteError::Failed { message: format!("执行任务失败: {e}") })?
 }
 
+/// F3：锁定/解除锁定单个包（`apt-mark hold|unhold`）。
+///
+/// 与写事务共用两阶段锁与审计；没有变更清单，因此豁免预览。
+#[tauri::command]
+pub async fn set_package_hold(
+    state: State<'_, AptBackend>,
+    app: AppHandle,
+    name: String,
+    hold: bool,
+    run_id: String,
+) -> Result<Option<bool>, WriteError> {
+    if !is_valid_pkg_name(&name) {
+        return Err(WriteError::Failed {
+            message: "非法的包名".into(),
+        });
+    }
+    validate_run_id(&run_id)?;
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend.set_package_hold(&name, hold, &run_id, &mut |line: &str| {
+            let _ = app.emit(EVENT_OUTPUT, line);
+        })
+    })
+    .await
+    .map_err(|e| WriteError::Failed {
+        message: format!("执行任务失败: {e}"),
+    })?
+}
+
 /// US-UIR-05b：请求中断当前执行。
 ///
 /// 只向 `run_id` 匹配的执行发送取消信号；`Ok(false)` 表示通道已关闭
@@ -393,6 +423,7 @@ pub fn get_settings(state: State<'_, SettingsStore>) -> AppSettings {
 #[tauri::command]
 pub fn set_settings(
     state: State<'_, SettingsStore>,
+    retention: State<'_, Retention>,
     settings: AppSettings,
 ) -> Result<(), String> {
     // 白名单校验：只接受三视图取值，避免脏数据污染偏好
@@ -400,7 +431,17 @@ pub fn set_settings(
         "all" | "installed" | "upgradable" => {}
         other => return Err(format!("非法的默认视图: {other}")),
     }
-    state.save(&settings)
+    // F4：上限由 polkit 126 写死的 5 分钟决定，越界直接拒绝而不是静默截断
+    if settings.auth_keep_minutes > 5 {
+        return Err(format!(
+            "授权保持时长最多 5 分钟（收到 {}）",
+            settings.auth_keep_minutes
+        ));
+    }
+    state.save(&settings)?;
+    // 保存成功后再改运行期策略：改成 0 会立即撤销现有授权
+    retention.set_minutes(settings.auth_keep_minutes);
+    Ok(())
 }
 
 #[cfg(test)]

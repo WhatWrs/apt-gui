@@ -247,4 +247,9 @@ export const historySourceLabel: Record<string, string> = {
 export interface AppSettings {
   /** 初始视图：all | installed | upgradable（偏好只影响初始视图，不改视图集合） */
   default_view: ViewFilter;
+  /**
+   * F4：管理员授权保持时长（整分钟）。
+   * 0 = 每次操作都询问；上限 5 由 polkit 自身决定，应用只能提前撤销。
+   */
+  auth_keep_minutes: number;
 }

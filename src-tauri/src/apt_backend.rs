@@ -31,6 +31,7 @@ use crate::model::{
     PackageEntry, PackageFiles, Page, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState,
     WriteError,
 };
+use crate::polkit_session::Retention;
 use crate::priv_proxy::{self, RunRegistry};
 use crate::txn_parser::{equivalent_command, parse_dry_run, parse_update_output};
 use crate::volume;
@@ -46,6 +47,8 @@ pub struct AptBackend {
     audit: AuditStore,
     /// 当前执行注册表（US-UIR-05b）：取消请求按 run_id 精确投递
     runs: RunRegistry,
+    /// F4：polkit 临时授权保持策略，每次提权执行后按设置对账
+    retention: Retention,
 }
 
 impl AptBackend {
@@ -53,7 +56,7 @@ impl AptBackend {
     ///
     /// `data_dir`：应用数据目录（Linux 下 `~/.local/share/<identifier>/`），
     /// 审计记录持久化于此（用户运行期可写，**不需要 root**）。
-    pub fn new(data_dir: PathBuf) -> Result<Self, String> {
+    pub fn new(data_dir: PathBuf, retention: Retention) -> Result<Self, String> {
         let mut index = PackageIndex::from_fs(
             "/var/lib/dpkg/status",
             "/var/lib/apt/lists",
@@ -63,11 +66,18 @@ impl AptBackend {
         // 索引退回版本比较，并在列表响应里带上「口径未校验」标志。
         // 这里没有输出通道，警告由 UInt 通过 Page.extensions 呈现。
         let _ = calibrate(&mut index);
+        // 口径没校准成功时，至少把 hold 标记补上，保证列表行仍能显示锁定状态。
+        if !index.is_calibrated() {
+            if let Ok(held) = apt_query::held_packages() {
+                index.apply_held(&held);
+            }
+        }
         Ok(Self {
             index: Arc::new(RwLock::new(Arc::new(index))),
             lock: LockGuard::default(),
             audit: AuditStore::new(data_dir),
             runs: RunRegistry::default(),
+            retention,
         })
     }
 
@@ -93,6 +103,11 @@ impl AptBackend {
                     on_output(&format!(
                         "[警告] 可升级口径未与 apt 对齐（{reason}），本次按版本号推断"
                     ));
+                    // hold 与可升级口径是两次独立查询：前者成功就先把锁标记补上，
+                    // 否则列表会在口径校准失败时丢掉「已锁定」提示。
+                    if let Ok(held) = apt_query::held_packages() {
+                        fresh.apply_held(&held);
+                    }
                 }
                 let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Arc::new(fresh);
@@ -123,6 +138,7 @@ impl AptBackend {
             lock: LockGuard::default(),
             audit: AuditStore::new(dir),
             runs: RunRegistry::default(),
+            retention: Retention::disabled(),
         }
     }
 
@@ -301,6 +317,8 @@ impl Backend for AptBackend {
             collected.push(line.to_string());
             on_output(line);
         });
+        // F4：执行已结束，按设置处理这次授权（0 分钟立即撤销，1–4 分钟起计时）
+        self.retention.after_run();
         let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
         // 审计：refresh 也是写操作，成败均落一条（update 无 txn_id，用即时 id）
         self.audit(
@@ -446,6 +464,7 @@ impl AptBackend {
             &txn.packages,
             |line| on_output(line),
         );
+        self.retention.after_run();
         if matches!(&outcome, Ok(o) if o.cancelled) {
             self.audit(&txn.txn_id, "gui", "clean", "cancelled", None);
             return Err(WriteError::Cancelled {
@@ -465,6 +484,78 @@ impl AptBackend {
         }
         txn.state = TxnState::Done;
         Ok(txn)
+    }
+
+    /// F3：锁定/解除锁定单个包（`apt-mark hold|unhold`）。
+    ///
+    /// 豁免预览（没有变更清单），但属于真正的写操作：探测外部锁 → 取全局锁 →
+    /// 提权执行 → 释放 → 重载索引 → 复核 → 审计。复核是必要的：apt-mark 对
+    /// 「匹配不到」也可能返回 0，只看退出码会把「什么都没做」当成成功。
+    pub fn set_package_hold(
+        &self,
+        name: &str,
+        hold: bool,
+        run_id: &str,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<Option<bool>, WriteError> {
+        let op = if hold { "hold" } else { "unhold" };
+        let txn_id = crate::commands::new_txn_id();
+        self.probe_external()?;
+        let guard = self.acquire_write_lock()?;
+        let outcome = priv_proxy::execute_privileged(
+            &self.runs,
+            run_id,
+            op,
+            &[name.to_string()],
+            &mut *on_output,
+        );
+        self.retention.after_run();
+        let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
+        let exec_err = outcome.as_ref().err().cloned();
+        drop(guard);
+        self.reload_index(on_output);
+
+        // 只有真正执行成功才复核；中断/失败保留各自的错误语义。
+        // 成功时把**复核后的状态**返回给前端，前端据此立即更新详情，
+        // 不再依赖第二次 get_package_detail（索引重载后口径可能暂不可用）。
+        // 复核不可用时返回 None，前端显示「暂无法确认」，不猜测成败。
+        let mut failure: Option<WriteError> = None;
+        let mut verified: Option<bool> = None;
+        let (result, error_code) = if cancelled {
+            failure = Some(WriteError::Cancelled {
+                message: "已按请求中断，版本锁定状态可能未改变。".into(),
+            });
+            ("cancelled", None)
+        } else if let Some(e) = exec_err {
+            failure = Some(WriteError::Failed { message: e.clone() });
+            ("failed", Some(e))
+        } else {
+            match crate::apt_query::held_packages() {
+                Ok(held) if held.contains(name) == hold => {
+                    verified = Some(hold);
+                    ("done", None)
+                }
+                Ok(_) => {
+                    let action = if hold { "锁定" } else { "解除锁定" };
+                    let msg =
+                        format!("命令已执行，但复核发现包「{name}」未{action}，请检查 apt-mark 输出。");
+                    failure = Some(WriteError::Failed { message: msg.clone() });
+                    ("failed", Some(msg))
+                }
+                Err(reason) => {
+                    // 复核不可用不推翻已执行的操作，但必须让用户知道校验缺失。
+                    on_output(&format!(
+                        "[警告] 无法复核版本锁定状态（{reason}），请稍后在详情页确认。"
+                    ));
+                    ("done", None)
+                }
+            }
+        };
+        self.audit(&txn_id, "gui", op, result, error_code);
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(verified),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -509,6 +600,7 @@ impl AptBackend {
         // ③ 提权执行（实时输出透传；run_id 绑定本次执行的取消通道）
         let outcome =
             priv_proxy::execute_privileged(&self.runs, run_id, op, packages, &mut *on_output);
+        self.retention.after_run();
         let cancelled = matches!(&outcome, Ok(o) if o.cancelled);
         // ④ 落审计（成败、中断均落）
         self.audit(

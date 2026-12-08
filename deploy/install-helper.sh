@@ -17,7 +17,8 @@
 #
 # 安全说明：
 #   - helper 以 root 运行，仅接受结构化参数（--op / --pkg），内部白名单拼装 apt 命令。
-#   - polkit action 限定 auth_admin，每次执行都需授权（OI-04，不缓存 root）。
+#   - polkit action 对活跃会话为 auth_admin_keep：授权由 polkit 最多保持 5 分钟，
+#     应用按用户设置提前撤销（F4）；helper 自身不缓存 root（OI-04）。
 
 set -euo pipefail
 
@@ -41,11 +42,23 @@ install -D -m 0755 -o root -g root "$HELPER_SRC" "$HELPER_DEST"
 echo "==> 安装 polkit action 到 $POLICY_DEST"
 install -D -m 0644 -o root -g root "$POLICY_SRC" "$POLICY_DEST"
 
-echo "==> 校验 polkit policy 语法"
+echo "==> 校验 polkit policy 是否已注册并生效"
 if command -v pkaction >/dev/null 2>&1; then
-  pkaction --verbose --action-id org.aptgui.manage-packages \
-    && echo "    polkit action 已注册: org.aptgui.manage-packages" \
-    || echo "    （pkaction 未能列出 action，请检查安装路径）"
+  # 旧版 policy 曾因 XML 注释里的 `--` 被 polkit 整份忽略；只看「文件已复制」
+  # 不够，必须确认 action 真的被 polkit 读到，否则 F4 的保持授权会静默失效。
+  if ! ACTION_INFO="$(pkaction --verbose --action-id org.aptgui.manage-packages 2>&1)"; then
+    echo "错误：polkit 未注册 org.aptgui.manage-packages" >&2
+    echo "$ACTION_INFO" >&2
+    exit 1
+  fi
+  if ! grep -Eq '^[[:space:]]*implicit active:[[:space:]]+auth_admin_keep$' <<<"$ACTION_INFO"; then
+    echo "错误：policy 已安装，但 allow_active 不是 auth_admin_keep" >&2
+    echo "$ACTION_INFO" >&2
+    exit 1
+  fi
+  echo "    polkit action 已注册: org.aptgui.manage-packages（allow_active=auth_admin_keep）"
+else
+  echo "警告：系统没有 pkaction，跳过 polkit 注册校验" >&2
 fi
 
 echo ""

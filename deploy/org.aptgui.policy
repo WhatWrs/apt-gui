@@ -8,9 +8,11 @@
 
   单一 action：org.aptgui.manage-packages
   用途：普通用户经 pkexec 拉起 PrivHelper（apt-gui-helper）以 root 执行写操作。
-  授权粒度：每事务一次管理员授权（auth_admin），helper 会话内不缓存 root（OI-04）。
+  授权粒度：活跃会话内一次管理员授权，默认由 polkit 保持 5 分钟
+  （auth_admin_keep；126 版时长写死，应用按用户设置的 0–5 分钟提前撤销）。
+  helper 会话内不缓存 root（OI-04）。远程/非活跃会话仍为每次授权。
 
-  安全：PrivHelper 只接受结构化参数（--op / --pkg），白名单校验，
+  安全：PrivHelper 只接受结构化参数（op / pkg 字段），白名单校验，
   不接受前端传入的原始命令字符串（TR-04）。本 policy 不授予通用 root，
   仅放行 apt-gui-helper 这一个白名单执行体。
 -->
@@ -27,9 +29,11 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin</allow_active>
+      <!-- F4：只对活跃本地会话保持授权；应用负责按设置提前撤销 -->
+      <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <!-- 未显式声明的注解保持为空；不授予持久授权，强制每次询问 -->
+    <!-- 保持时长由 polkit 固定为 5 分钟；应用通过 D-Bus 提前撤销自己那条 -->
+    <!-- pkexec 按 exec.path 精确匹配：helper 必须安装到此路径才能命中本 action -->
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/apt-gui-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
   </action>

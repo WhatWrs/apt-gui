@@ -103,7 +103,6 @@ export function PreviewDialog({
             >
               {preview?.label ?? "操作"}
             </span>
-            （此步只预演，不修改系统）
           </DialogDescription>
         </DialogHeader>
 
@@ -149,11 +148,17 @@ export function PreviewDialog({
           <div className="space-y-4">
             {/* 变更清单 */}
             <div className="max-h-64 overflow-auto rounded-lg border">
-              <table className="w-full text-sm">
+              {/* 固定布局 + 定宽列：包名再长也只在自己列内折行，动作列不会被压成竖排 */}
+              <table className="w-full table-fixed text-sm">
+                <colgroup>
+                  <col />
+                  <col className="w-20" />
+                  <col className="w-40" />
+                </colgroup>
                 <thead className="sticky top-0 bg-muted text-left text-xs text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">包</th>
-                    <th className="px-3 py-2 font-medium">动作</th>
+                    <th className="px-3 py-2 font-medium whitespace-nowrap">动作</th>
                     <th className="px-3 py-2 font-medium">版本</th>
                   </tr>
                 </thead>
@@ -171,14 +176,14 @@ export function PreviewDialog({
                           )}
                         </span>
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 whitespace-nowrap">
                         <span
                           className={cn("text-xs font-medium", changeActionTone[c.action])}
                         >
                           {changeActionLabel[c.action] ?? c.action}
                         </span>
                       </td>
-                      <td className="px-3 py-2 text-xs text-muted-foreground">
+                      <td className="px-3 py-2 text-xs break-all text-muted-foreground">
                         {c.from_ver ? `${c.from_ver} → ${c.to_ver ?? "?"}` : (c.to_ver ?? "—")}
                       </td>
                     </tr>

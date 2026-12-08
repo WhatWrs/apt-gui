@@ -27,6 +27,9 @@ import {
   Circle,
   ExternalLink,
   FileSearch,
+  Lock,
+  LockOpen,
+  Loader2,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -49,6 +52,16 @@ import { PreviewDialog, type PreviewState } from "@/components/PreviewDialog";
 import { LiveRunDialog, type LiveRunState } from "@/components/LiveRunDialog";
 import { LockWaitDialog, type LockWaitState } from "@/components/LockWaitDialog";
 import { SettingsDialog } from "@/components/settings-dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { PackageIcon } from "@/components/PackageIcon";
 import {
   FileQueryView,
@@ -66,6 +79,7 @@ import {
   refreshLists,
   resolveChanges,
   searchPackages,
+  setPackageHold,
   setSettings,
 } from "@/lib/api";
 import {
@@ -120,8 +134,9 @@ function StatusBadge({ status }: { status: PackageStatus }) {
 /**
  * 候选来源与锁定标记（FR-UPG-02 / FR-UPG-03）。
  *
- * 只在「可升级」上出现：这两个信息都是解释「为什么它出现在这里」，
- * 对已安装/可用行没有意义。文字标签而非只靠颜色（US-UIR-07）。
+ * backports 只在可升级行出现，用来解释「为什么它出现在这里」；
+ * hold 是包自身的状态，已安装/可升级行都要显示，不能等到打开详情才看得到。
+ * 图标 + 文字，不靠颜色单独传达（US-UIR-07）。
  */
 function ExtensionBadges({ pkg }: { pkg: PackageEntry }) {
   const { from_backports, hold } = pkg.extensions;
@@ -134,7 +149,11 @@ function ExtensionBadges({ pkg }: { pkg: PackageEntry }) {
         </Badge>
       )}
       {hold && (
-        <Badge variant="outline" title="apt-mark hold：已锁定版本，apt 不会升级它">
+        <Badge
+          variant="warning"
+          title="apt-mark hold：已锁定版本，apt 不会升级它"
+        >
+          <Lock aria-hidden="true" />
           已锁定
         </Badge>
       )}
@@ -184,6 +203,7 @@ export default function App() {
   const [view, setView] = useState<ViewFilter>("upgradable");
   const [settings, setSettingsState] = useState<AppSettings>({
     default_view: "upgradable",
+    auth_keep_minutes: 0,
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -232,6 +252,12 @@ export default function App() {
   const [refreshResult, setRefreshResult] = useState<SourceRefresh[] | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
+  // F3：版本锁定确认框与执行态（只做单包，不做批量）
+  const [holdConfirm, setHoldConfirm] = useState<{
+    name: string;
+    hold: boolean;
+  } | null>(null);
+  const [holding, setHolding] = useState(false);
 
   // M5：实时输出面板（FR-07，执行期间逐行流式显示 apt 输出，非单一转圈）
   const [liveRun, setLiveRun] = useState<LiveRunState | null>(null);
@@ -388,16 +414,33 @@ export default function App() {
 
   // Bug 3：写操作后索引已重载，但 selected/detail 是旧快照。
   // 这里按包名重取详情并回写；若用户已切走则丢弃结果，避免串包。
-  const syncSelectedDetail = useCallback(async (name: string) => {
-    try {
-      const fresh = await getPackageDetail(name);
-      if (selectedNameRef.current !== name) return;
-      setDetail(fresh);
-      setSelected(fresh.entry);
-    } catch {
-      // 列表刷新已经反映结果；详情同步失败不覆盖主流程
-    }
-  }, []);
+  //
+  // `fallbackHold`：hold/unhold 成功后后端已复核过真实状态。若随后的详情
+  // 重取恰好赶上 apt 口径未校准（hold 返回 null），不能让界面从「已锁定」
+  // 退回「未知」，用本次复核值兜底。
+  const syncSelectedDetail = useCallback(
+    async (name: string, fallbackHold?: boolean) => {
+      try {
+        let fresh = await getPackageDetail(name);
+        if (selectedNameRef.current !== name) return;
+        if (fresh.extensions.hold === null && fallbackHold !== undefined) {
+          fresh = {
+            ...fresh,
+            entry: {
+              ...fresh.entry,
+              extensions: { ...fresh.entry.extensions, hold: fallbackHold },
+            },
+            extensions: { ...fresh.extensions, hold: fallbackHold },
+          };
+        }
+        setDetail(fresh);
+        setSelected(fresh.entry);
+      } catch {
+        // 列表刷新已经反映结果；详情同步失败不覆盖主流程
+      }
+    },
+    []
+  );
 
   // UI-R5 / US-UIR-05b：中断后的一致性检查与修复提示。
   //
@@ -779,6 +822,136 @@ export default function App() {
         );
       } finally {
         setCleaning(false);
+      }
+    };
+    await run();
+  };
+
+  // F3：锁定/解除锁定单个包（apt-mark hold/unhold，豁免预览，直接执行）
+  //
+  // 与 clean 同款「直接执行」流程：打开实时面板 → 提权执行 → 刷新详情与列表。
+  // 解锁后必须重载列表：被 hold 影响的包可能重新进入「可升级」口径（AC-F3-05）。
+  const doSetHold = async (name: string, hold: boolean) => {
+    const label = hold ? "锁定版本" : "解除锁定";
+    setHolding(true);
+    let runId = newRunId();
+    setLiveRun({
+      title: label,
+      lines: [],
+      running: true,
+      status: "running",
+      runId,
+      // 单包 apt-mark 是瞬时操作：直接取消，不问
+      cancelNeedsConfirm: false,
+    });
+    setLiveRunOpen(true);
+    const run = async () => {
+      // 重试（Busy/LockHeld 后）换新 run_id：上一次并未真正执行，旧 id 已失效
+      runId = newRunId();
+      setLiveRun((p) => (p ? { ...p, runId } : p));
+      try {
+        // 后端返回的是执行后用 `apt-mark showhold` 复核过的状态。
+        // 先就地回写，详情页立即变化；随后再拉一次完整详情补齐其他字段。
+        const applied = await setPackageHold(name, hold, runId);
+        // applied 为 null 表示执行成功但复核不可用；此时不猜状态，
+        // 保持现有显示，由随后的详情重取给出「暂无法确认」。
+        if (applied !== null) {
+          setSelected((prev) =>
+            prev && prev.name === name
+              ? {
+                  ...prev,
+                  extensions: { ...prev.extensions, hold: applied },
+                }
+              : prev
+          );
+          setDetail((prev) =>
+            prev && prev.entry.name === name
+              ? {
+                  ...prev,
+                  entry: {
+                    ...prev.entry,
+                    extensions: {
+                      ...prev.entry.extensions,
+                      hold: applied,
+                    },
+                  },
+                  extensions: { ...prev.extensions, hold: applied },
+                }
+              : prev
+          );
+        }
+        toast.success(
+          hold ? `已锁定「${name}」的版本。` : `已解除「${name}」的版本锁定。`,
+          {
+            // 锁定会让包从「可升级」视图消失；不解释一句，用户会以为它丢了。
+            // 复核不可用时优先说明「状态未知」，不把未验证的结果说成已生效。
+            description:
+              applied === null
+                ? "未能复核锁定状态，请稍后刷新详情确认。"
+                : hold
+                  ? viewRef.current === "upgradable"
+                    ? "它已从「可升级」列表移除，可在「已安装」中查看锁定状态。"
+                    : undefined
+                  : "它已重新参与 apt 的升级。",
+            action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+          }
+        );
+        setLiveRun((p) =>
+          p
+            ? {
+                ...p,
+                running: false,
+                status: "done",
+                lines: [...p.lines, `[完成] ${label}成功。`],
+              }
+            : p
+        );
+        void syncSelectedDetail(name, applied ?? undefined);
+        // 刷新当前视图 + 已安装数；可升级列表会按 apt 的新口径重建
+        void load(queryRef.current, viewRef.current, false);
+        void refreshInstalledCount();
+      } catch (e) {
+        // US-UIR-05b：用户中断 → 中断态 + 一致性检查
+        const werr = parseWriteError(e);
+        if (werr.kind === "cancelled") {
+          setLiveRun((p) =>
+            p
+              ? {
+                  ...p,
+                  running: false,
+                  status: "cancelled",
+                  lines: [
+                    ...p.lines,
+                    "",
+                    `[已中断] ${werr.message ?? "已按请求中断。"}`,
+                  ],
+                }
+              : p
+          );
+          void afterCancelled(label);
+          void syncSelectedDetail(name);
+          return;
+        }
+        // M6：Busy/LockHeld → 弹等待-取消对话框（轮询重试本次操作）
+        if (handleWriteError(e, () => void run())) return;
+        const reason = werr.message ?? String(e);
+        toast.error(`${label}失败：${reason}`, {
+          action: { label: "查看输出", onClick: () => setLiveRunOpen(true) },
+        });
+        setLiveRun((p) =>
+          p
+            ? {
+                ...p,
+                running: false,
+                status: "failed",
+                lines: [...p.lines, "", `[失败] ${reason}`],
+              }
+            : p
+        );
+        // 失败也可能是部分生效，详情必须回读真实状态
+        void syncSelectedDetail(name);
+      } finally {
+        setHolding(false);
       }
     };
     await run();
@@ -1350,11 +1523,18 @@ export default function App() {
                       <div className="min-w-0 flex-1">
                         <div
                           className={cn(
-                            "truncate text-sm",
+                            "flex min-w-0 items-center gap-1.5 text-sm",
                             isSelected ? "font-semibold" : "font-medium"
                           )}
                         >
-                          {pkg.name}
+                          <span className="truncate">{pkg.name}</span>
+                          {/* 锁定状态在列表行就能扫到，不必打开详情 */}
+                          {pkg.extensions.hold && (
+                            <Lock
+                              aria-label="已锁定版本"
+                              className="h-3.5 w-3.5 shrink-0 text-warning"
+                            />
+                          )}
                         </div>
                         <div className="truncate text-xs text-muted-foreground">
                           {pkg.version}
@@ -1475,7 +1655,7 @@ export default function App() {
                     >
                       包信息
                     </h3>
-                    <dl className="grid grid-cols-1 gap-x-8 gap-y-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
+                    <dl className="grid grid-cols-1 items-start gap-x-8 gap-y-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
                       <MetaItem label="可用版本" value={detail.entry.version} mono />
                       <MetaItem
                         label="已安装版本"
@@ -1499,16 +1679,79 @@ export default function App() {
                           mono
                         />
                       )}
-                      {detail.extensions.hold !== null && (
-                        <MetaItem
-                          label="版本锁定"
-                          value={
-                            detail.extensions.hold
-                              ? "已锁定（apt-mark hold）"
-                              : "未锁定"
-                          }
-                        />
-                      )}
+                      {/* F3：锁定状态与操作入口放在同一个字段里，不再挤占标题行 */}
+                      <div className="min-w-0">
+                        <dt className="text-xs text-muted-foreground">版本锁定</dt>
+                        <dd className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                          <span className="inline-flex items-center gap-1.5">
+                            {detail.extensions.hold === null ? (
+                              <Circle
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 text-muted-foreground"
+                              />
+                            ) : detail.extensions.hold ? (
+                              <Lock
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 text-warning"
+                              />
+                            ) : (
+                              <LockOpen
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 text-muted-foreground"
+                              />
+                            )}
+                            {detail.extensions.hold === null
+                              ? "暂无法确认"
+                              : detail.extensions.hold
+                                ? "已锁定"
+                                : "未锁定"}
+                          </span>
+                          {detail.extensions.hold !== null &&
+                            (selected.status === "installed" ||
+                              selected.status === "upgradable") && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                disabled={holding}
+                                onClick={() =>
+                                  setHoldConfirm({
+                                    name: selected.name,
+                                    hold: !detail.extensions.hold,
+                                  })
+                                }
+                              >
+                                {holding ? (
+                                  <Loader2
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 animate-spin"
+                                  />
+                                ) : detail.extensions.hold ? (
+                                  <LockOpen
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5"
+                                  />
+                                ) : (
+                                  <Lock
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5"
+                                  />
+                                )}
+                                {detail.extensions.hold ? "解除" : "锁定"}
+                              </Button>
+                            )}
+                        </dd>
+                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                          {detail.extensions.hold === null
+                            ? "apt 口径尚未校验，稍后刷新列表再试。"
+                            : detail.extensions.hold
+                              ? "apt 的普通升级会跳过此包。"
+                              : selected.status === "installed" ||
+                                  selected.status === "upgradable"
+                                ? "锁定后 apt 的普通升级不会改动此包。"
+                                : "仅已安装的包可以锁定版本。"}
+                        </p>
+                      </div>
                       {detail.homepage && (
                         <div className="sm:col-span-2">
                           <dt className="text-xs text-muted-foreground">主页</dt>
@@ -1872,6 +2115,39 @@ export default function App() {
           retry?.();
         }}
       />
+
+      {/* F3：锁定/解除锁定确认（单包，不提供批量入口） */}
+      <AlertDialog
+        open={holdConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setHoldConfirm(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {holdConfirm?.hold ? "锁定版本" : "解除锁定"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {holdConfirm?.hold
+                ? `锁定后 apt 的普通升级不会改动「${holdConfirm.name}」，之后可以随时解除。`
+                : `解除后「${holdConfirm?.name}」会重新参与 apt 的升级。`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                const target = holdConfirm;
+                setHoldConfirm(null);
+                if (target) void doSetHold(target.name, target.hold);
+              }}
+            >
+              继续
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* UI-R3：设置面板（US-UIR-02，保存即持久化，下次启动生效） */}
       <SettingsDialog

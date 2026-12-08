@@ -5,7 +5,8 @@
 //! # 安全模型（TR-04，不可协商）
 //! - **只接受结构化参数**：`--op <op>` + 重复 `--pkg <name>`。
 //!   拒绝任何原始命令字符串——前端无法注入 shell 片段。
-//! - **op 白名单**：仅 install/remove/purge/upgrade/dist-upgrade/autoremove/clean/update。
+//! - **op 白名单**：仅 install/remove/purge/upgrade/dist-upgrade/autoremove/clean/update，
+//!   以及 F3 的 hold/unhold（后者走 `apt-mark`，同样只接受结构化包名）。
 //! - **包名白名单**：复用 [`crate::backend::is_valid_pkg_name`]（`[a-zA-Z0-9+.-]`）。
 //! - **数组传参**：内部用 `Command::arg()` 拼装，禁止 shell 拼接。
 //! - **最小权限**：helper 仅做"拼装并执行一条 apt 命令 + 透传输出"，
@@ -54,6 +55,9 @@ const ALLOWED_OPS: &[&str] = &[
     "autoremove",
     "clean",
     "update",
+    // F3：版本锁定。走 apt-mark，不是 apt-get。
+    "hold",
+    "unhold",
 ];
 
 /// 解析 `--op` 值。非法/未知操作直接拒绝（写操作不可含糊）。
@@ -70,6 +74,8 @@ fn parse_op(op: &str) -> Result<CommandOp, String> {
         "autoremove" => CommandOp::AutoRemove,
         "clean" => CommandOp::Clean,
         "update" => CommandOp::Update,
+        "hold" => CommandOp::Hold,
+        "unhold" => CommandOp::Unhold,
         // ALLOWED_OPS 已保证此处不可达；防御性覆盖
         other => return Err(format!("PrivHelper 拒绝未知操作: {other}")),
     })
@@ -90,6 +96,10 @@ pub enum CommandOp {
     Clean,
     /// 刷新源（FR-10，`apt update`，非事务操作）
     Update,
+    /// F3：锁定版本（`apt-mark hold`）
+    Hold,
+    /// F3：解除锁定（`apt-mark unhold`）
+    Unhold,
 }
 
 impl CommandOp {
@@ -103,6 +113,16 @@ impl CommandOp {
             Self::AutoRemove => "autoremove",
             Self::Clean => "clean",
             Self::Update => "update",
+            Self::Hold => "hold",
+            Self::Unhold => "unhold",
+        }
+    }
+
+    /// 可执行文件：hold/unhold 走 apt-mark，其余走 apt-get。
+    fn apt_program(self) -> &'static str {
+        match self {
+            Self::Hold | Self::Unhold => "apt-mark",
+            _ => "apt-get",
         }
     }
 
@@ -113,6 +133,33 @@ impl CommandOp {
             Self::Install | Self::Remove | Self::Purge | Self::Upgrade
         )
     }
+
+    /// 是否要求**恰好一个**包名（F3：apt-mark 的单包操作）。
+    fn requires_exact_package(self) -> bool {
+        matches!(self, Self::Hold | Self::Unhold)
+    }
+}
+
+/// 把包名转成锚定并转义的正则模式，供 `apt-mark` 使用。
+///
+/// `apt-mark` 把参数当正则：若包名在详情加载后被移除，裸包名会退化为模式匹配，
+/// 可能误命中别的包（如 `python3.12` 的正则语义）。锚定 + 转义后，不存在的包
+/// 只会「匹配不到」，不会伤及无辜。包名白名单只允许 `[a-zA-Z0-9+.-]`，
+/// 这里仍按通用正则元字符转义，避免将来白名单放宽时留下漏洞。
+fn mark_pattern(pkg: &str) -> String {
+    let mut out = String::with_capacity(pkg.len() + 2);
+    out.push('^');
+    for ch in pkg.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('$');
+    out
 }
 
 /// 解析命令行参数为 (op, packages)。
@@ -153,6 +200,13 @@ fn parse_args<I: Iterator<Item = String>>(
 
     let op_str = op.ok_or_else(|| "PrivHelper: 缺少 --op".to_string())?;
     let op = parse_op(&op_str)?;
+    // F3：hold/unhold 是单包操作，多一个或少一个都拒绝，不做「批量锁定」的暗门。
+    if op.requires_exact_package() && packages.len() != 1 {
+        return Err(format!(
+            "PrivHelper: {} 需要且只能指定一个包",
+            op.apt_subcommand()
+        ));
+    }
     Ok((op, packages))
 }
 
@@ -161,6 +215,13 @@ fn parse_args<I: Iterator<Item = String>>(
 /// `update` 不需要 `-y` 也不需要包名；其余写操作带 `-y`。
 fn apt_args(op: CommandOp, packages: &[String]) -> Vec<String> {
     let mut args = vec![op.apt_subcommand().to_string()];
+    if op.requires_exact_package() {
+        // apt-mark 不吃 -y，且包名按正则解释：传锚定转义后的模式。
+        if let Some(pkg) = packages.first() {
+            args.push(mark_pattern(pkg));
+        }
+        return args;
+    }
     if op == CommandOp::Update {
         // 只刷 /etc/apt/sources.list.d（与主程序 refresh_lists 语义一致）
         args.extend(
@@ -189,7 +250,7 @@ fn apt_args(op: CommandOp, packages: &[String]) -> Vec<String> {
 /// 因此分支只放在纯参数函数 [`apt_args`] 里，这里是**单一路径**，
 /// 任何 op（含 update）都不可能在设 stdin 前提前返回。
 fn apt_cmd(op: CommandOp, packages: &[String]) -> Command {
-    let mut cmd = Command::new("apt-get");
+    let mut cmd = Command::new(op.apt_program());
     cmd.env("LC_ALL", "C");
     cmd.args(apt_args(op, packages));
     cmd.stdin(Stdio::null());
@@ -295,7 +356,7 @@ fn run_apt_interruptible(op: CommandOp, packages: &[String]) -> (i32, bool) {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("PrivHelper 执行 apt-get 失败: {e}");
+            eprintln!("PrivHelper 执行 {} 失败: {e}", op.apt_program());
             return (3, false);
         }
     };
@@ -312,8 +373,8 @@ fn run_apt_interruptible(op: CommandOp, packages: &[String]) -> (i32, bool) {
 
 /// helper 主入口：由 bin/apt-gui-helper.rs 以 root 调用。
 ///
-/// 忽略第 0 个参数（程序名），解析余下结构化参数，拼装并执行 apt-get，
-/// stdout/stderr 原样透传，返回 apt 退出码。
+/// 忽略第 0 个参数（程序名），解析余下结构化参数，拼装并执行 apt-get / apt-mark，
+/// stdout/stderr 原样透传，返回子命令退出码。
 pub fn run_as_root(argv: &[String]) -> i32 {
     // argv[0] 是程序名，跳过。
     let parsed = match parse_args(argv.iter().skip(1).cloned()) {
@@ -445,6 +506,50 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
         assert!(args.contains(&"autoremove".to_string()));
         assert!(!args.contains(&"bash".to_string()));
+    }
+
+    // ---- F3：版本锁定 ----
+
+    #[test]
+    fn parses_hold_and_unhold() {
+        let (op, pkgs) =
+            parse_args(argv(&["--op", "hold", "--pkg", "bash"]).into_iter()).unwrap();
+        assert_eq!(op, CommandOp::Hold);
+        assert_eq!(pkgs, vec!["bash"]);
+
+        let (op, pkgs) =
+            parse_args(argv(&["--op", "unhold", "--pkg", "bash"]).into_iter()).unwrap();
+        assert_eq!(op, CommandOp::Unhold);
+        assert_eq!(pkgs, vec!["bash"]);
+    }
+
+    #[test]
+    fn hold_requires_exactly_one_package() {
+        // 少一个、多一个都拒绝——不提供批量锁定的暗门
+        assert!(parse_args(argv(&["--op", "hold"]).into_iter()).is_err());
+        assert!(parse_args(
+            argv(&["--op", "hold", "--pkg", "a", "--pkg", "b"]).into_iter()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn apt_cmd_hold_uses_apt_mark_and_anchored_pattern() {
+        let cmd = apt_cmd(CommandOp::Hold, &["libstdc++6".to_string()]);
+        assert_eq!(cmd.get_program().to_string_lossy(), "apt-mark");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["hold", "^libstdc\\+\\+6$"]);
+        assert!(!args.contains(&"-y".to_string()), "apt-mark 不接受 -y");
+    }
+
+    #[test]
+    fn mark_pattern_escapes_regex_metacharacters() {
+        assert_eq!(mark_pattern("python3.12"), "^python3\\.12$");
+        assert_eq!(mark_pattern("libstdc++6"), "^libstdc\\+\\+6$");
+        assert_eq!(mark_pattern("foo-bar"), "^foo-bar$");
     }
 
     // ---- US-UIR-05b：取消通道 ----
