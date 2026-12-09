@@ -12,7 +12,7 @@
 #
 #   HELPER_BIN 默认取 src-tauri/target/release/apt-gui-helper（release 构建）。
 #   开发期可用 debug 构建：
-#     cargo build --bin apt-gui-helper
+#     cargo build --manifest-path src-tauri/Cargo.toml --bin apt-gui-helper
 #     sudo bash deploy/install-helper.sh src-tauri/target/debug/apt-gui-helper
 #
 # 安全说明：

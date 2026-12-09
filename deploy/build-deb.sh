@@ -13,7 +13,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
 OUT="${OUT:-$ROOT/gpui-app/target/deb}"
 BIN="$ROOT/gpui-app/target/release/apt-gui-gpui"

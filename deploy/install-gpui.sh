@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装 GPUI 原生界面（第一阶段/第二阶段/第三阶段已落码，尚未移除 Tauri 应用）。
+# 安装 GPUI 原生界面（唯一界面；旧 Tauri/React 已移除）。
 #
 # 用法：
 #   sudo bash deploy/install-gpui.sh              # 安装到 /usr

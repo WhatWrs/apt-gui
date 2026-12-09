@@ -1,21 +1,11 @@
 [package]
 name = "apt-gui"
-version = "0.1.0"
-description = "Linux APT 包管理器图形界面"
+version = "0.1.1"
+description = "APT 后端库与提权 helper（供 GPUI 前端复用）"
 edition = "2021"
-# 存在多个二进制（apt-gui 主应用 + bench_read 基准工具）时，
-# 指定 cargo run 的默认目标为主应用，避免歧义
-default-run = "apt-gui"
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-# F5：单实例运行。重复启动时由插件把已有窗口带到前台，第二个进程直接退出。
-tauri-plugin-single-instance = "2"
 # F4：调用 polkit 的临时授权枚举/撤销接口（系统总线）。
-# 该依赖在 Linux 上已由 single-instance 插件间接引入，这里显式声明以便直接使用。
 zbus = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,4 +15,4 @@ libc = "0.2"
 
 [lib]
 name = "apt_gui_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]

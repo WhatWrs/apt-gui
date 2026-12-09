@@ -1,41 +1,46 @@
 //! 第一阶段只读界面：包列表、三视图、搜索、详情、主题与状态。
 //!
 //! 设计约束：只读；不提供安装/卸载/升级/锁定入口，不触发提权。
+//!
+//! 视觉约束（refactoring-ui）：
+//! - 每屏一个 Primary；详情有「安装/升级」时，全局「全部升级」降为 Secondary。
+//! - Secondary = surface + 1px border；Tertiary = Link（仅返回/主页）；复制用 CopyButton。
+//! - 危险：卸载用填充 Danger，清除用 Outline；确认弹窗统一填充 Danger。
+//! - 列表/详情 = surface + 1px border，不叠阴影；分组间距 16 > 组内 12/8。
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use apt_gui_lib::settings::AppSettings;
 use apt_gui_lib::backend::ViewFilter;
 use apt_gui_lib::model::{
     BrokenReport, FileOwners, HistoryEntry, ListExtensions, PackageDetail, PackageEntry,
     PackageFiles, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState, WriteError,
 };
+use apt_gui_lib::settings::AppSettings;
 use ely_gpui_component::{
-    buttons::{Button, ButtonVariant, SegmentedControl},
+    buttons::{Button, ButtonVariant, CopyButton, SegmentedControl},
     data_display::{Badge, Tone},
     feedback::{EmptyState, ErrorView},
     forms::{Input, InputEvent, SearchInput, TextInput},
+    layout::SplitPane,
     lists::{ListItem, VirtualList},
     motion::Spinner,
     overlays::Dialog,
     primitives::{FocusRing, FocusScope, IconName},
-    theme::{ActiveTheme, IconSize, Mode, Theme},
+    theme::{ActiveTheme, ControlSize, IconSize, Mode, Radius, Theme},
     typography::Heading,
 };
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, FocusHandle, Focusable, Image,
-    ImageFormat, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, AnyElement, App, AppContext, Axis, Context, ElementId, FocusHandle,
+    Focusable, Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use crate::data::DataService;
 
-const DETAIL_WIDTH: f32 = 340.0;
 const SEARCH_WIDTH: f32 = 360.0;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +108,51 @@ enum PackageAction {
     Upgrade,
 }
 
+/// Visual weight for actions. One Primary per view; Secondary for ordinary
+/// actions; Tertiary only for navigation links. Danger is a semantic fill for
+/// the common destructive action and its confirmation; Outline is the quieter
+/// variant for rarer destructive actions such as purge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnLevel {
+    Primary,
+    Secondary,
+    Tertiary,
+    Outline,
+    Danger,
+}
+
+fn level_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    level: BtnLevel,
+) -> Button {
+    let variant = match level {
+        BtnLevel::Primary => ButtonVariant::Primary,
+        BtnLevel::Secondary => ButtonVariant::Secondary,
+        BtnLevel::Tertiary => ButtonVariant::Link,
+        BtnLevel::Outline => ButtonVariant::Outline,
+        BtnLevel::Danger => ButtonVariant::Danger,
+    };
+    Button::new(id, label).variant(variant)
+}
+
+/// A surface card for the list and detail panes: one boundary, one radius.
+fn panel(content: impl IntoElement, cx: &App) -> gpui::Div {
+    let theme = cx.theme();
+    gpui::div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(theme.radius(Radius::Lg))
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.surface)
+        .child(content)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MainView {
     Packages,
@@ -155,6 +205,7 @@ pub struct AppView {
     history: Option<Vec<HistoryEntry>>,
     history_loading: bool,
     history_error: Option<String>,
+    split_sizes: Vec<f32>,
     file_mode: FileMode,
     file_input: gpui::Entity<TextInput>,
     file_filter: gpui::Entity<TextInput>,
@@ -171,19 +222,16 @@ impl AppView {
                 .placeholder("搜索包名或描述")
                 .label("搜索包名或描述")
         });
-        let sub = cx.subscribe(
-            &search,
-            |this: &mut Self, input, event: &InputEvent, cx| {
-                if *event == InputEvent::Changed {
-                    this.query = input.read(cx).text().to_string();
-                    if this.data.is_some() {
-                        this.refilter(cx);
-                    } else {
-                        cx.notify();
-                    }
+        let sub = cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
+            if *event == InputEvent::Changed {
+                this.query = input.read(cx).text().to_string();
+                if this.data.is_some() {
+                    this.refilter(cx);
+                } else {
+                    cx.notify();
                 }
-            },
-        );
+            }
+        });
         let search_focus = search.read(cx).focus_handle(cx);
         let list_focus = cx.focus_handle().tab_stop(true);
         if std::env::var_os("APT_GUI_GPUI_FOCUS_LIST").is_some() {
@@ -201,14 +249,12 @@ impl AppView {
                 .placeholder("过滤路径或包名")
                 .label("过滤结果")
         });
-        let file_filter_sub = cx.subscribe(
-            &file_filter,
-            |_: &mut Self, _, event: &InputEvent, cx| {
+        let file_filter_sub =
+            cx.subscribe(&file_filter, |_: &mut Self, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Changed {
                     cx.notify();
                 }
-            },
-        );
+            });
         let view = match std::env::var("APT_GUI_GPUI_VIEW").as_deref() {
             Ok("all") => ViewFilter::All,
             Ok("upgradable") => ViewFilter::Upgradable,
@@ -248,6 +294,7 @@ impl AppView {
             history: None,
             history_loading: false,
             history_error: None,
+            split_sizes: vec![0.62, 0.38],
             file_mode: FileMode::Package,
             file_input,
             file_filter,
@@ -276,9 +323,7 @@ impl AppView {
 
         let this = cx.entity();
         cx.spawn(async move |_, cx| {
-            let result = cx
-                .background_spawn(async { DataService::open() })
-                .await;
+            let result = cx.background_spawn(async { DataService::open() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
@@ -297,11 +342,7 @@ impl AppView {
                         if let Ok(spec) = std::env::var("APT_GUI_GPUI_PREVIEW") {
                             if let Some((op, name)) = spec.split_once(':') {
                                 if let Some(action) = parse_package_action(op) {
-                                    this.begin_operation(
-                                        action,
-                                        name.to_string(),
-                                        cx,
-                                    );
+                                    this.begin_operation(action, name.to_string(), cx);
                                 }
                             }
                         }
@@ -323,16 +364,12 @@ impl AppView {
                                     },
                                     cx,
                                 );
-                                this.file_input.update(cx, |input, cx| {
-                                    input.set_text(query, cx)
-                                });
+                                this.file_input
+                                    .update(cx, |input, cx| input.set_text(query, cx));
                                 this.run_file_query(cx);
-                                if let Ok(filter) =
-                                    std::env::var("APT_GUI_GPUI_FILE_FILTER")
-                                {
-                                    this.file_filter.update(cx, |input, cx| {
-                                        input.set_text(filter, cx)
-                                    });
+                                if let Ok(filter) = std::env::var("APT_GUI_GPUI_FILE_FILTER") {
+                                    this.file_filter
+                                        .update(cx, |input, cx| input.set_text(filter, cx));
                                 }
                             }
                         }
@@ -397,9 +434,7 @@ impl AppView {
         let icon_name = name.clone();
         let this = cx.entity();
         cx.spawn(async move |_, cx| {
-            let result = cx
-                .background_spawn(async move { data.detail(&name) })
-                .await;
+            let result = cx.background_spawn(async move { data.detail(&name) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.detail_generation != generation {
                     return;
@@ -423,18 +458,13 @@ impl AppView {
         cx.spawn(async move |_, cx| {
             let icon_name_bg = icon_name.clone();
             let result = cx
-                .background_spawn(async move {
-                    icon_data.package_icon(&icon_name_bg)
-                })
+                .background_spawn(async move { icon_data.package_icon(&icon_name_bg) })
                 .await;
             let _ = this_icon.update(cx, |this, cx| {
                 if this.selected.as_deref() != Some(icon_name.as_str()) {
                     return;
                 }
-                this.icon = result
-                    .ok()
-                    .flatten()
-                    .and_then(|url| decode_data_url(&url));
+                this.icon = result.ok().flatten().and_then(|url| decode_data_url(&url));
                 cx.notify();
             });
         })
@@ -490,6 +520,16 @@ impl AppView {
         cx.notify();
     }
 
+    fn back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.detail = None;
+        self.icon = None;
+        self.detail_error = None;
+        self.detail_loading = false;
+        self.detail_generation += 1;
+        cx.notify();
+    }
+
     fn load_history(&mut self, cx: &mut Context<Self>) {
         let Some(data) = self.data.clone() else {
             return;
@@ -499,9 +539,7 @@ impl AppView {
         cx.notify();
         let this = cx.entity();
         cx.spawn(async move |_, cx| {
-            let result = cx
-                .background_spawn(async move { data.history(200) })
-                .await;
+            let result = cx.background_spawn(async move { data.history(200) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.history_loading = false;
                 match result {
@@ -565,12 +603,10 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     match mode {
-                        FileMode::Package => data
-                            .package_files(&query)
-                            .map(FileQueryResult::Package),
-                        FileMode::Path => data
-                            .file_owners(&query)
-                            .map(FileQueryResult::Owners),
+                        FileMode::Package => {
+                            data.package_files(&query).map(FileQueryResult::Package)
+                        }
+                        FileMode::Path => data.file_owners(&query).map(FileQueryResult::Owners),
                     }
                 })
                 .await;
@@ -586,12 +622,7 @@ impl AppView {
         .detach();
     }
 
-    fn begin_operation(
-        &mut self,
-        action: PackageAction,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_operation(&mut self, action: PackageAction, name: String, cx: &mut Context<Self>) {
         let (op, title) = match action {
             PackageAction::Install => (TxnOp::Install, format!("安装「{name}」")),
             PackageAction::Remove => (TxnOp::Remove, format!("卸载「{name}」")),
@@ -601,12 +632,7 @@ impl AppView {
         self.begin_resolve(op, vec![name], title, cx);
     }
 
-    fn begin_global(
-        &mut self,
-        op: TxnOp,
-        title: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_global(&mut self, op: TxnOp, title: impl Into<String>, cx: &mut Context<Self>) {
         self.begin_resolve(op, Vec::new(), title.into(), cx);
     }
 
@@ -636,10 +662,7 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok(txn) if txn.changes.is_empty() => {
-                        this.op_error = Some((
-                            preview_title,
-                            "没有需要变更的内容。".into(),
-                        ));
+                        this.op_error = Some((preview_title, "没有需要变更的内容。".into()));
                     }
                     Ok(txn) => {
                         this.preview = Some(PreviewState {
@@ -724,62 +747,54 @@ impl AppView {
                 let _ = line_tx.send(RunMessage::Line(line.to_string()));
             };
             let outcome = match &kind {
-                RunKind::Apply(txn) => {
-                    RunOutcome::Apply(data.apply(txn, &run_id, &mut output))
-                }
+                RunKind::Apply(txn) => RunOutcome::Apply(data.apply(txn, &run_id, &mut output)),
                 RunKind::Hold { name, hold } => {
                     RunOutcome::Hold(data.hold(name, *hold, &run_id, &mut output))
                 }
-                RunKind::Refresh => {
-                    RunOutcome::Refresh(data.refresh(&run_id, &mut output))
-                }
+                RunKind::Refresh => RunOutcome::Refresh(data.refresh(&run_id, &mut output)),
             };
             let _ = tx.send(RunMessage::Done(outcome));
         });
 
         let this = cx.entity();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |_, cx| loop {
+            let mut done = false;
             loop {
-                let mut done = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(RunMessage::Line(line)) => {
-                            let _ = this.update(cx, |this, cx| {
-                                let mut scroll = false;
-                                if let Some(run) = this.run.as_mut() {
-                                    run.lines.push(line);
-                                    if run.lines.len() > 5000 {
-                                        run.lines.drain(0..1000);
-                                    }
-                                    scroll = true;
+                match rx.try_recv() {
+                    Ok(RunMessage::Line(line)) => {
+                        let _ = this.update(cx, |this, cx| {
+                            let mut scroll = false;
+                            if let Some(run) = this.run.as_mut() {
+                                run.lines.push(line);
+                                if run.lines.len() > 5000 {
+                                    run.lines.drain(0..1000);
                                 }
-                                if scroll {
-                                    this.run_scroll.scroll_to_bottom();
-                                }
-                                cx.notify();
-                            });
-                        }
-                        Ok(RunMessage::Done(outcome)) => {
-                            let _ = this.update(cx, |this, cx| {
-                                this.finish_run(outcome, cx)
-                            });
-                            done = true;
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            done = true;
-                            break;
-                        }
+                                scroll = true;
+                            }
+                            if scroll {
+                                this.run_scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Ok(RunMessage::Done(outcome)) => {
+                        let _ = this.update(cx, |this, cx| this.finish_run(outcome, cx));
+                        done = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
                     }
                 }
-                if done {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
             }
+            if done {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
         })
         .detach();
     }
@@ -812,16 +827,14 @@ impl AppView {
                         }
                         Err(WriteError::LockHeld { holder }) => {
                             run.status = RunStatus::Failed;
-                            run.lines.push(format!(
-                                "[失败] 系统包管理锁被外部进程占用：{holder}"
-                            ));
+                            run.lines
+                                .push(format!("[失败] 系统包管理锁被外部进程占用：{holder}"));
                             run.retry = Some(kind);
                         }
                         Err(WriteError::PreviewDrifted) => {
                             run.status = RunStatus::Failed;
-                            run.lines.push(
-                                "[失败] 预览后系统状态已变化，请重新预览。".into(),
-                            );
+                            run.lines
+                                .push("[失败] 预览后系统状态已变化，请重新预览。".into());
                             if let RunKind::Apply(txn) = &kind {
                                 run.retry_preview = Some((
                                     txn.op,
@@ -923,10 +936,8 @@ impl AppView {
         match data.detect_broken() {
             Ok(report) if report.has_broken => {
                 if let Some(run) = self.run.as_mut() {
-                    run.lines.push(format!(
-                        "[警告] 检测到 broken 包：{}",
-                        report.detail
-                    ));
+                    run.lines
+                        .push(format!("[警告] 检测到 broken 包：{}", report.detail));
                 }
                 self.broken_report = Some(report);
             }
@@ -935,8 +946,7 @@ impl AppView {
             }
             Err(error) => {
                 if let Some(run) = self.run.as_mut() {
-                    run.lines
-                        .push(format!("[警告] broken 检测失败：{error}"));
+                    run.lines.push(format!("[警告] broken 检测失败：{error}"));
                 }
             }
         }
@@ -975,9 +985,8 @@ impl AppView {
                         }
                         Err(error) => {
                             run.cancel_requested = false;
-                            run.lines.push(format!(
-                                "[中断] {error}；取消请求未送达，可重试。"
-                            ));
+                            run.lines
+                                .push(format!("[中断] {error}；取消请求未送达，可重试。"));
                         }
                     }
                 }
@@ -1008,18 +1017,12 @@ impl AppView {
         if let Some(error) = &self.load_error {
             let this = cx.entity();
             return centered(
-                ErrorView::new(
-                    "load-error",
-                    IconName::CircleAlert,
-                    "无法读取包数据",
-                )
-                .body(error.clone())
-                .action(
-                    Button::new("retry-load", "重试").on_click(move |_, _, cx| {
+                ErrorView::new("load-error", IconName::CircleAlert, "无法读取包数据")
+                    .body(error.clone())
+                    .action(Button::new("retry-load", "重试").on_click(move |_, _, cx| {
                         this.update(cx, |this, cx| this.start_load(cx));
-                    }),
-                )
-                .into_any_element(),
+                    }))
+                    .into_any_element(),
             );
         }
         if self.entries.is_empty() {
@@ -1042,6 +1045,7 @@ impl AppView {
         let key_rows = rows.clone();
         let key_selected = selected.clone();
         let key_this = this.clone();
+        let accent = theme.colors.accent;
         gpui::div()
             .id("pkg-list-focus")
             .track_focus(&self.list_focus)
@@ -1080,7 +1084,7 @@ impl AppView {
                         let is_selected = selected.as_deref() == Some(name.as_str());
                         let update = this.clone();
                         let focus = list_focus.clone();
-                        ListItem::new(entry.name.clone(), entry.name.clone())
+                        let item = ListItem::new(entry.name.clone(), entry.name.clone())
                             .description(format!(
                                 "{} · {}",
                                 status_label(entry.status),
@@ -1092,7 +1096,16 @@ impl AppView {
                                 window.focus(&focus, cx);
                                 let name = name.clone();
                                 update.update(cx, |this, cx| this.select(name, cx));
+                            });
+                        gpui::div()
+                            .w_full()
+                            .border_l_2()
+                            .border_color(if is_selected {
+                                accent
+                            } else {
+                                gpui::transparent_black()
                             })
+                            .child(item)
                             .into_any_element()
                     },
                 )
@@ -1104,35 +1117,21 @@ impl AppView {
     fn action_buttons(
         &self,
         entry: &PackageEntry,
-        hold: Option<bool>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let base_this = cx.entity();
         let base_name = entry.name.clone();
         let disabled = self.busy || self.run.is_some() || self.preview.is_some();
         let mut row = gpui::div().flex().flex_wrap().items_center().gap_2();
-        let copy_name = base_name.clone();
-        row = row.child(
-            Button::new("copy-package-name", "复制包名")
-                .variant(ButtonVariant::Ghost)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        copy_name.clone(),
-                    ));
-                }),
-        );
         if entry.installed_version.is_some() {
             let name = base_name.clone();
             let this = base_this.clone();
             row = row.child(
-                Button::new("pkg-files", "文件清单")
-                    .variant(ButtonVariant::Secondary)
+                level_button("pkg-files", "文件清单", BtnLevel::Secondary)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let name = name.clone();
-                        this.update(cx, |this, cx| {
-                            this.open_package_files(name, cx)
-                        });
+                        this.update(cx, |this, cx| this.open_package_files(name, cx));
                     }),
             );
         }
@@ -1141,8 +1140,7 @@ impl AppView {
             let name = base_name.clone();
             let this = base_this.clone();
             row = row.child(
-                Button::new("pkg-install", "安装")
-                    .variant(ButtonVariant::Primary)
+                level_button("pkg-install", "安装", BtnLevel::Primary)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let name = name.clone();
@@ -1156,8 +1154,7 @@ impl AppView {
                 let name = base_name.clone();
                 let this = base_this.clone();
                 row = row.child(
-                    Button::new("pkg-upgrade", "升级")
-                        .variant(ButtonVariant::Primary)
+                    level_button("pkg-upgrade", "升级", BtnLevel::Primary)
                         .disabled(disabled)
                         .on_click(move |_, _, cx| {
                             let name = name.clone();
@@ -1170,8 +1167,7 @@ impl AppView {
             let name = base_name.clone();
             let this = base_this.clone();
             row = row.child(
-                Button::new("pkg-remove", "卸载")
-                    .variant(ButtonVariant::Danger)
+                level_button("pkg-remove", "卸载", BtnLevel::Danger)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let name = name.clone();
@@ -1183,8 +1179,7 @@ impl AppView {
             let name = base_name.clone();
             let this = base_this.clone();
             row = row.child(
-                Button::new("pkg-purge", "清除")
-                    .variant(ButtonVariant::Outline)
+                level_button("pkg-purge", "清除", BtnLevel::Outline)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let name = name.clone();
@@ -1192,29 +1187,6 @@ impl AppView {
                             this.begin_operation(PackageAction::Purge, name, cx)
                         });
                     }),
-            );
-
-            let hold_value = hold;
-            let name = base_name.clone();
-            let this = base_this.clone();
-            row = row.child(
-                Button::new(
-                    "pkg-hold",
-                    if hold_value == Some(true) {
-                        "解除锁定"
-                    } else {
-                        "锁定版本"
-                    },
-                )
-                .variant(ButtonVariant::Secondary)
-                .disabled(disabled || hold_value.is_none())
-                .on_click(move |_, _, cx| {
-                    let name = name.clone();
-                    this.update(cx, |this, cx| {
-                        this.hold_confirm = Some((name, hold_value != Some(true)));
-                        cx.notify();
-                    });
-                }),
             );
         }
 
@@ -1254,29 +1226,86 @@ impl AppView {
             return centered(
                 ErrorView::new("detail-error", IconName::CircleAlert, "详情加载失败")
                     .body(error.clone())
-                    .action(Button::new("retry-detail", "重试").on_click(
-                        move |_, _, cx| {
+                    .action(
+                        Button::new("retry-detail", "重试").on_click(move |_, _, cx| {
                             let name = retry_name.clone();
                             this.update(cx, |this, cx| this.select(name, cx));
-                        },
-                    ))
+                        }),
+                    )
                     .into_any_element(),
             );
         }
 
         let Some(detail) = &self.detail else {
             return centered(
-                EmptyState::new("no-detail", IconName::CircleAlert, "暂无详情")
-                    .into_any_element(),
+                EmptyState::new("no-detail", IconName::CircleAlert, "暂无详情").into_any_element(),
             );
         };
 
         let entry = &detail.entry;
         let hold = detail.extensions.hold;
+        let hold_value = hold;
+        let hold_entity = cx.entity();
+        let hold_name = entry.name.clone();
+        let hold_disabled = self.busy
+            || self.run.is_some()
+            || self.preview.is_some()
+            || hold_value.is_none();
+        let version_lock = gpui::div()
+            .w_full()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(
+                gpui::div()
+                    .w(px(110.0))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.colors.fg_subtle)
+                    .child("版本锁定"),
+            )
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(theme.colors.fg)
+                            .child(hold_label(hold)),
+                    )
+                    .when(entry.installed_version.is_some(), |row| {
+                        row.child(
+                            level_button(
+                                "pkg-hold",
+                                if hold_value == Some(true) {
+                                    "解除锁定"
+                                } else {
+                                    "锁定版本"
+                                },
+                                BtnLevel::Secondary,
+                            )
+                            .size(ControlSize::Sm)
+                            .disabled(hold_disabled)
+                            .on_click(move |_, _, cx| {
+                                let name = hold_name.clone();
+                                hold_entity.update(cx, |this, cx| {
+                                    this.hold_confirm =
+                                        Some((name, hold_value != Some(true)));
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+            );
         let meta = gpui::div()
             .flex()
-            .flex_wrap()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .child(meta_item("可用版本", entry.version.clone(), cx))
             .child(meta_item(
                 "已安装版本",
@@ -1310,7 +1339,7 @@ impl AppView {
                 },
                 cx,
             ))
-            .child(meta_item("版本锁定", hold_label(hold), cx));
+            .child(version_lock);
 
         gpui::div()
             .flex()
@@ -1323,18 +1352,20 @@ impl AppView {
                     .flex_col()
                     .gap_2()
                     .child({
-                        let icon = self.icon.clone().map(|icon| {
-                            gpui::img(icon)
-                                .w(px(36.0))
-                                .h(px(36.0))
-                                .into_any_element()
-                        });
+                        let icon = self
+                            .icon
+                            .clone()
+                            .map(|icon| gpui::img(icon).w(px(36.0)).h(px(36.0)).into_any_element());
                         gpui::div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .children(icon)
                             .child(Heading::h2(entry.name.clone()))
+                            .child(CopyButton::new(
+                                "copy-package-name",
+                                entry.name.clone(),
+                            ))
                     })
                     .child(
                         gpui::div()
@@ -1344,9 +1375,7 @@ impl AppView {
                             .gap_2()
                             .child(status_badge(entry.status))
                             .when(entry.extensions.hold, |row| {
-                                row.child(
-                                    Badge::new("已锁定").tone(Tone::Warning),
-                                )
+                                row.child(Badge::new("已锁定").tone(Tone::Warning))
                             })
                             .child(
                                 gpui::div()
@@ -1355,23 +1384,16 @@ impl AppView {
                                     .child(format!("apt-gui · {}", entry.name)),
                             ),
                     )
-                    .child(self.action_buttons(entry, hold, cx)),
+                    .child(self.action_buttons(entry, cx)),
             )
             .child(meta)
             .child(homepage_section(detail.homepage.as_deref(), cx))
             .child(detail_section(
                 "描述",
-                detail
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| "—".into()),
+                detail.description.clone().unwrap_or_else(|| "—".into()),
                 cx,
             ))
-            .child(detail_section(
-                "依赖",
-                join_or_dash(&detail.depends),
-                cx,
-            ))
+            .child(detail_section("依赖", join_or_dash(&detail.depends), cx))
             .child(detail_section(
                 "被依赖",
                 join_or_dash(&detail.reverse_depends),
@@ -1395,7 +1417,11 @@ impl AppView {
             .flex()
             .flex_wrap()
             .gap_3()
-            .child(preview_stat("变更", format!("{} 项", txn.changes.len()), cx))
+            .child(preview_stat(
+                "变更",
+                format!("{} 项", txn.changes.len()),
+                cx,
+            ))
             .child(preview_stat(
                 "下载",
                 if txn.download_known {
@@ -1448,10 +1474,7 @@ impl AppView {
                         gpui::div()
                             .text_xs()
                             .text_color(theme.colors.fg_muted)
-                            .child(format!(
-                                "{} · {versions}",
-                                action_label(&change.action)
-                            )),
+                            .child(format!("{} · {versions}", action_label(&change.action))),
                     )
                     .into_any_element()
             })
@@ -1460,12 +1483,7 @@ impl AppView {
             .id("preview-changes")
             .max_h(px(220.0))
             .overflow_y_scroll()
-            .child(
-                gpui::div()
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            );
+            .child(gpui::div().flex().flex_col().children(rows));
         let equivalent = gpui::div()
             .flex()
             .flex_col()
@@ -1480,20 +1498,16 @@ impl AppView {
                 gpui::div()
                     .text_xs()
                     .text_color(theme.colors.fg_muted)
-                    .child(
-                        txn.equivalent_cmd
-                            .clone()
-                            .unwrap_or_else(|| "—".into()),
-                    ),
+                    .child(txn.equivalent_cmd.clone().unwrap_or_else(|| "—".into())),
             );
 
         let confirm_entity = cx.entity();
         let confirm_txn = txn.clone();
         let confirm_disabled = txn.has_essential_removal || txn.changes.is_empty();
-        let confirm_variant = if txn.op.is_removal() {
-            ButtonVariant::Danger
+        let confirm_level = if txn.op.is_removal() {
+            BtnLevel::Danger
         } else {
-            ButtonVariant::Primary
+            BtnLevel::Primary
         };
         let mut dialog = Dialog::new("preview-dialog", title, close)
             .detail("确认后经 pkexec 提权执行；执行中可请求中断。")
@@ -1502,15 +1516,13 @@ impl AppView {
             .child(changes)
             .child(equivalent)
             .action(|close| {
-                Button::new("preview-cancel", "取消")
-                    .variant(ButtonVariant::Ghost)
+                level_button("preview-cancel", "取消", BtnLevel::Secondary)
                     .on_click(move |_, window, cx| close(window, cx))
             });
         dialog = dialog.action(move |close| {
             let this = confirm_entity.clone();
             let txn = confirm_txn.clone();
-            Button::new("preview-confirm", "确认执行")
-                .variant(confirm_variant)
+            level_button("preview-confirm", "确认执行", confirm_level)
                 .disabled(confirm_disabled)
                 .on_click(move |_, window, cx| {
                     close(window, cx);
@@ -1532,11 +1544,7 @@ impl AppView {
         let close_entity = cx.entity();
         let close = move |_: &mut Window, cx: &mut App| {
             close_entity.update(cx, |this, cx| {
-                if this
-                    .run
-                    .as_ref()
-                    .is_some_and(|run| run.running)
-                {
+                if this.run.as_ref().is_some_and(|run| run.running) {
                     return;
                 }
                 this.run = None;
@@ -1565,72 +1573,79 @@ impl AppView {
             .max_h(px(320.0))
             .overflow_y_scroll()
             .track_scroll(&self.run_scroll)
-            .child(
-                gpui::div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(lines),
-            );
+            .child(gpui::div().flex().flex_col().gap_0p5().children(lines));
         let cancel_entity = cx.entity();
         let retry_entity = cx.entity();
         let retry_preview_entity = cx.entity();
         let retry_kind = run.retry.clone();
         let retry_preview = run.retry_preview.clone();
+        let has_retry = retry_kind.is_some();
         let mut dialog = Dialog::new("run-dialog", run.title.clone(), close)
             .held()
             .detail(status)
             .child(log)
             .action(move |close| {
                 if running {
-                    Button::new(
+                    level_button(
                         "run-cancel",
                         if cancel_requested {
                             "正在取消…"
                         } else {
                             "取消执行"
                         },
+                        BtnLevel::Secondary,
                     )
-                    .variant(ButtonVariant::Danger)
                     .disabled(cancel_requested)
                     .on_click(move |_, _, cx| {
                         cancel_entity.update(cx, |this, cx| this.request_cancel(cx));
                     })
                     .into_any_element()
                 } else {
-                    Button::new("run-close", "关闭")
-                        .variant(ButtonVariant::Primary)
-                        .on_click(move |_, window, cx| close(window, cx))
-                        .into_any_element()
+                    level_button(
+                        "run-close",
+                        "关闭",
+                        if has_retry {
+                            BtnLevel::Secondary
+                        } else {
+                            BtnLevel::Primary
+                        },
+                    )
+                    .on_click(move |_, window, cx| close(window, cx))
+                    .into_any_element()
                 }
             });
         if let Some(kind) = retry_kind {
             dialog = dialog.action(move |_close| {
                 let this = retry_entity.clone();
-                Button::new("run-retry", "重试")
-                    .variant(ButtonVariant::Primary)
-                    .on_click(move |_, _, cx| {
-                        let kind = kind.clone();
-                        this.update(cx, |this, cx| {
-                            this.run = None;
-                            this.start_run(kind, cx);
-                        });
-                    })
+                level_button("run-retry", "重试", BtnLevel::Primary).on_click(move |_, _, cx| {
+                    let kind = kind.clone();
+                    this.update(cx, |this, cx| {
+                        this.run = None;
+                        this.start_run(kind, cx);
+                    });
+                })
             });
         }
         if let Some((op, packages, title)) = retry_preview {
             dialog = dialog.action(move |_close| {
                 let this = retry_preview_entity.clone();
-                Button::new("run-repreview", "重新预览")
-                    .variant(ButtonVariant::Primary)
-                    .on_click(move |_, _, cx| {
-                        let packages = packages.clone();
-                        let title = title.clone();
-                        this.update(cx, |this, cx| {
-                            this.run = None;
-                            this.begin_resolve(op, packages, title, cx);
-                        });
-                    })
+                level_button(
+                    "run-repreview",
+                    "重新预览",
+                    if has_retry {
+                        BtnLevel::Secondary
+                    } else {
+                        BtnLevel::Primary
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    let packages = packages.clone();
+                    let title = title.clone();
+                    this.update(cx, |this, cx| {
+                        this.run = None;
+                        this.begin_resolve(op, packages, title, cx);
+                    });
+                })
             });
         }
         Some(dialog.into_any_element())
@@ -1677,15 +1692,12 @@ impl AppView {
                 close,
             )
             .detail(if hold {
-                format!(
-                    "锁定后 apt 的普通升级不会改动「{name}」，之后可以随时解除。"
-                )
+                format!("锁定后 apt 的普通升级不会改动「{name}」，之后可以随时解除。")
             } else {
                 format!("解除后「{name}」会重新参与 apt 的升级。")
             })
             .action(|close| {
-                Button::new("hold-cancel", "取消")
-                    .variant(ButtonVariant::Ghost)
+                level_button("hold-cancel", "取消", BtnLevel::Secondary)
                     .on_click(move |_, window, cx| close(window, cx))
             })
             .action(move |close| {
@@ -1723,8 +1735,7 @@ impl AppView {
             Dialog::new("confirm-action", title, close)
                 .detail(body)
                 .action(|close| {
-                    Button::new("confirm-action-cancel", "取消")
-                        .variant(ButtonVariant::Ghost)
+                    level_button("confirm-action-cancel", "取消", BtnLevel::Secondary)
                         .on_click(move |_, window, cx| close(window, cx))
                 })
                 .action(move |close| {
@@ -1779,20 +1790,17 @@ impl AppView {
                                 .child("启动时的默认视图"),
                         )
                         .child(
-                            SegmentedControl::new(
-                                "settings-default-view",
-                                view_value,
-                            )
-                            .segment("all", "全部", None)
-                            .segment("installed", "已安装", None)
-                            .segment("upgradable", "可升级", None)
-                            .on_change(move |value, _, cx| {
-                                let value = value.to_string();
-                                view_entity.update(cx, |this, cx| {
-                                    this.settings_draft.default_view = value;
-                                    cx.notify();
-                                });
-                            }),
+                            SegmentedControl::new("settings-default-view", view_value)
+                                .segment("all", "全部", None)
+                                .segment("installed", "已安装", None)
+                                .segment("upgradable", "可升级", None)
+                                .on_change(move |value, _, cx| {
+                                    let value = value.to_string();
+                                    view_entity.update(cx, |this, cx| {
+                                        this.settings_draft.default_view = value;
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                 )
                 .child(
@@ -1807,19 +1815,16 @@ impl AppView {
                                 .child("默认主题"),
                         )
                         .child(
-                            SegmentedControl::new(
-                                "settings-theme",
-                                theme_value,
-                            )
-                            .segment("dark", "深色", None)
-                            .segment("light", "浅色", None)
-                            .on_change(move |value, _, cx| {
-                                let value = value.to_string();
-                                theme_entity.update(cx, |this, cx| {
-                                    this.settings_draft.default_theme = value;
-                                    cx.notify();
-                                });
-                            }),
+                            SegmentedControl::new("settings-theme", theme_value)
+                                .segment("dark", "深色", None)
+                                .segment("light", "浅色", None)
+                                .on_change(move |value, _, cx| {
+                                    let value = value.to_string();
+                                    theme_entity.update(cx, |this, cx| {
+                                        this.settings_draft.default_theme = value;
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                 )
                 .child(
@@ -1834,29 +1839,24 @@ impl AppView {
                                 .child("管理员授权保持时长（最长 5 分钟）"),
                         )
                         .child(
-                            SegmentedControl::new(
-                                "settings-keep-minutes",
-                                keep_value,
-                            )
-                            .segment("0", "每次", None)
-                            .segment("1", "1 分", None)
-                            .segment("2", "2 分", None)
-                            .segment("3", "3 分", None)
-                            .segment("4", "4 分", None)
-                            .segment("5", "5 分", None)
-                            .on_change(move |value, _, cx| {
-                                let minutes =
-                                    value.as_ref().parse::<u8>().unwrap_or(0);
-                                keep_entity.update(cx, |this, cx| {
-                                    this.settings_draft.auth_keep_minutes = minutes;
-                                    cx.notify();
-                                });
-                            }),
+                            SegmentedControl::new("settings-keep-minutes", keep_value)
+                                .segment("0", "每次", None)
+                                .segment("1", "1 分", None)
+                                .segment("2", "2 分", None)
+                                .segment("3", "3 分", None)
+                                .segment("4", "4 分", None)
+                                .segment("5", "5 分", None)
+                                .on_change(move |value, _, cx| {
+                                    let minutes = value.as_ref().parse::<u8>().unwrap_or(0);
+                                    keep_entity.update(cx, |this, cx| {
+                                        this.settings_draft.auth_keep_minutes = minutes;
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                 )
                 .action(|close| {
-                    Button::new("settings-cancel", "取消")
-                        .variant(ButtonVariant::Ghost)
+                    level_button("settings-cancel", "取消", BtnLevel::Secondary)
                         .on_click(move |_, window, cx| close(window, cx))
                 })
                 .action(move |_close| {
@@ -1879,8 +1879,9 @@ impl AppView {
         let refresh_entity = this.clone();
         let header = gpui::div()
             .flex()
+            .items_start()
             .justify_between()
-            .items_center()
+            .gap_4()
             .child(
                 gpui::div()
                     .flex()
@@ -1889,19 +1890,17 @@ impl AppView {
                     .child(Heading::h2("历史记录"))
                     .child(
                         gpui::div()
-                            .text_xs()
-                            .text_color(fg_subtle)
+                            .text_sm()
+                            .text_color(fg_muted)
                             .child("来自 apt history.log 与本工具审计"),
                     ),
             )
             .child(
-                Button::new("history-refresh", "刷新")
-                    .variant(ButtonVariant::Secondary)
-                    .on_click(move |_, _, cx| {
-                        refresh_entity.update(cx, |this, cx| {
-                            this.load_history(cx)
-                        });
-                    }),
+                level_button("history-refresh", "刷新", BtnLevel::Secondary).on_click(
+                    move |_, _, cx| {
+                        refresh_entity.update(cx, |this, cx| this.load_history(cx));
+                    },
+                ),
             );
 
         let body = if self.history_loading {
@@ -1923,6 +1922,23 @@ impl AppView {
                 let rows: Vec<AnyElement> = history
                     .iter()
                     .map(|entry| {
+                        let audit_txn = entry.source == "audit" && entry.pkg.starts_with("txn-");
+                        let title = format!(
+                            "{} · {}",
+                            action_label(&entry.op),
+                            if audit_txn {
+                                "审计事务"
+                            } else {
+                                &entry.pkg
+                            }
+                        );
+                        let detail = if audit_txn {
+                            entry.pkg.clone()
+                        } else if entry.version.is_empty() {
+                            "—".into()
+                        } else {
+                            entry.version.clone()
+                        };
                         gpui::div()
                             .flex()
                             .justify_between()
@@ -1940,20 +1956,10 @@ impl AppView {
                                         gpui::div()
                                             .text_sm()
                                             .text_color(theme.colors.fg)
-                                            .child(format!(
-                                                "{} · {}",
-                                                entry.op, entry.pkg
-                                            )),
+                                            .child(title),
                                     )
                                     .child(
-                                        gpui::div()
-                                            .text_xs()
-                                            .text_color(fg_muted)
-                                            .child(if entry.version.is_empty() {
-                                                "—".into()
-                                            } else {
-                                                entry.version.clone()
-                                            }),
+                                        gpui::div().text_xs().text_color(fg_muted).child(detail),
                                     ),
                             )
                             .child(
@@ -1972,10 +1978,7 @@ impl AppView {
                                         gpui::div()
                                             .text_xs()
                                             .text_color(fg_subtle)
-                                            .child(format!(
-                                                "{} · {}",
-                                                entry.source, entry.actor
-                                            )),
+                                            .child(format!("{} · {}", entry.source, entry.actor)),
                                     ),
                             )
                             .into_any_element()
@@ -1986,12 +1989,7 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        gpui::div()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    )
+                    .child(gpui::div().flex().flex_col().children(rows))
                     .into_any_element()
             }
         } else {
@@ -2014,7 +2012,6 @@ impl AppView {
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let fg_subtle = theme.colors.fg_subtle;
         let this = cx.entity();
         let mode_entity = this.clone();
         let query_entity = this.clone();
@@ -2037,10 +2034,7 @@ impl AppView {
                     let matching: Vec<&String> = files
                         .files
                         .iter()
-                        .filter(|path| {
-                            filter.is_empty()
-                                || path.to_lowercase().contains(&filter)
-                        })
+                        .filter(|path| filter.is_empty() || path.to_lowercase().contains(&filter))
                         .collect();
                     let rows: Vec<AnyElement> = matching
                         .iter()
@@ -2056,19 +2050,14 @@ impl AppView {
                                     gpui::div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_sm()
                                         .text_color(theme.colors.fg_muted)
                                         .child((*path).clone()),
                                 )
-                                .child(
-                                    Button::new(("copy-file-path", ix), "复制")
-                                        .variant(ButtonVariant::Ghost)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(
-                                                ClipboardItem::new_string(copy.clone()),
-                                            );
-                                        }),
-                                )
+                                .child(CopyButton::new(
+                                    ("copy-file-path", ix),
+                                    copy,
+                                ))
                                 .into_any_element()
                         })
                         .collect();
@@ -2076,7 +2065,11 @@ impl AppView {
                         "{} · {} 个登记路径{}{}",
                         files.package,
                         files.files.len(),
-                        if files.truncated { "（已截断）" } else { "" },
+                        if files.truncated {
+                            "（已截断）"
+                        } else {
+                            ""
+                        },
                         if filter.is_empty() {
                             String::new()
                         } else {
@@ -2099,13 +2092,7 @@ impl AppView {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .child(
-                                gpui::div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .children(rows),
-                            )
+                            .child(gpui::div().flex().flex_col().gap_0p5().children(rows))
                             .into_any_element()
                     };
                     gpui::div()
@@ -2127,10 +2114,7 @@ impl AppView {
                     let matching: Vec<&String> = owners
                         .packages
                         .iter()
-                        .filter(|pkg| {
-                            filter.is_empty()
-                                || pkg.to_lowercase().contains(&filter)
-                        })
+                        .filter(|pkg| filter.is_empty() || pkg.to_lowercase().contains(&filter))
                         .collect();
                     let packages = if owners.packages.is_empty() {
                         "没有已安装包登记此路径。".to_string()
@@ -2161,16 +2145,10 @@ impl AppView {
                                         .text_color(theme.colors.fg)
                                         .child(owners.path.clone()),
                                 )
-                                .child({
-                                    let copy = owners.path.clone();
-                                    Button::new("copy-owner-path", "复制路径")
-                                        .variant(ButtonVariant::Ghost)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(
-                                                ClipboardItem::new_string(copy.clone()),
-                                            );
-                                        })
-                                }),
+                                .child(CopyButton::new(
+                                    "copy-owner-path",
+                                    owners.path.clone(),
+                                )),
                         )
                         .child(
                             gpui::div()
@@ -2187,11 +2165,9 @@ impl AppView {
                                     .text_xs()
                                     .text_color(theme.colors.warning)
                                     .child("存在 dpkg diversion：")
-                                    .children(owners.extensions.diversions.iter().map(
-                                        |line| {
-                                            gpui::div().child(line.clone()).into_any_element()
-                                        },
-                                    )),
+                                    .children(owners.extensions.diversions.iter().map(|line| {
+                                        gpui::div().child(line.clone()).into_any_element()
+                                    })),
                             )
                         })
                         .into_any_element()
@@ -2210,6 +2186,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_3()
+            .pt_2()
             .child(
                 gpui::div()
                     .flex()
@@ -2218,8 +2195,8 @@ impl AppView {
                     .child(Heading::h2("文件归属查询"))
                     .child(
                         gpui::div()
-                            .text_xs()
-                            .text_color(fg_subtle)
+                            .text_sm()
+                            .text_color(theme.colors.fg_muted)
                             .child("只读查询 dpkg -L / dpkg -S，零提权。"),
                     ),
             )
@@ -2239,24 +2216,16 @@ impl AppView {
                                 } else {
                                     FileMode::Package
                                 };
-                                mode_entity.update(cx, |this, cx| {
-                                    this.set_file_mode(mode, cx)
-                                });
+                                mode_entity.update(cx, |this, cx| this.set_file_mode(mode, cx));
                             }),
                     )
-                    .child(
-                        gpui::div()
-                            .w(px(420.0))
-                            .child(Input::new(&self.file_input)),
-                    )
+                    .child(gpui::div().w(px(420.0)).child(Input::new(&self.file_input)))
                     .child(
                         Button::new("file-query", "查询")
                             .variant(ButtonVariant::Primary)
                             .disabled(self.file_loading)
                             .on_click(move |_, _, cx| {
-                                query_entity.update(cx, |this, cx| {
-                                    this.run_file_query(cx)
-                                });
+                                query_entity.update(cx, |this, cx| this.run_file_query(cx));
                             }),
                     ),
             )
@@ -2267,6 +2236,38 @@ impl AppView {
                     .into_any_element()
             }))
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_history_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        gpui::div()
+            .flex_1()
+            .min_h_0()
+            .child(panel(
+                gpui::div()
+                    .size_full()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_history(cx)),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_files_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        gpui::div()
+            .flex_1()
+            .min_h_0()
+            .child(panel(
+                gpui::div()
+                    .size_full()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_files(cx)),
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2290,45 +2291,22 @@ impl AppView {
         if let Some(dialog) = self.render_settings_dialog(cx) {
             dialogs.push(dialog);
         }
-        if self.main_view == MainView::History {
-            let close_entity = cx.entity();
-            let close = move |_: &mut Window, cx: &mut App| {
-                close_entity.update(cx, |this, cx| {
-                    this.main_view = MainView::Packages;
-                    cx.notify();
-                });
-            };
-            let content = self.render_history(cx);
-            dialogs.push(
-                Dialog::new("history-view", "历史记录", close)
-                    .fullscreen()
-                    .child(content)
-                    .into_any_element(),
-            );
-        }
-        if self.main_view == MainView::Files {
-            let close_entity = cx.entity();
-            let close = move |_: &mut Window, cx: &mut App| {
-                close_entity.update(cx, |this, cx| {
-                    this.main_view = MainView::Packages;
-                    cx.notify();
-                });
-            };
-            let content = self.render_files(cx);
-            dialogs.push(
-                Dialog::new("files-view", "文件归属查询", close)
-                    .fullscreen()
-                    .child(content)
-                    .into_any_element(),
-            );
-        }
         dialogs
     }
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let viewport = window.viewport_size();
+        let narrow =
+            std::env::var_os("APT_GUI_GPUI_NARROW").is_some() || viewport.width < px(900.0);
+        // Keep the count beside the view switch at the minimum window width.
+        let search_width = if viewport.width < px(700.0) {
+            px(250.0)
+        } else {
+            px(SEARCH_WIDTH)
+        };
         let is_dark = theme.is_dark();
         let bg = theme.colors.bg;
         let fg = theme.colors.fg;
@@ -2336,15 +2314,11 @@ impl Render for AppView {
         let border = theme.colors.border;
         let warning_subtle = theme.colors.warning_subtle;
         let warning = theme.colors.warning;
-        let radius_sm =
-            theme.radius(ely_gpui_component::theme::Radius::Sm);
+        let radius_sm = theme.radius(ely_gpui_component::theme::Radius::Sm);
         let this = cx.entity();
         let settings_entity = this.clone();
-        let next = if is_dark {
-            Mode::Light
-        } else {
-            Mode::Dark
-        };
+        let nav_entity = this.clone();
+        let next = if is_dark { Mode::Light } else { Mode::Dark };
         let calibration_warning = self
             .calibration
             .as_ref()
@@ -2359,9 +2333,7 @@ impl Render for AppView {
                     .text_color(warning)
                     .child(format!(
                         "「可升级」口径未与 apt 对齐：{}",
-                        c.calibration_error
-                            .as_deref()
-                            .unwrap_or("原因未知")
+                        c.calibration_error.as_deref().unwrap_or("原因未知")
                     ))
                     .into_any_element()
             });
@@ -2371,6 +2343,37 @@ impl Render for AppView {
             "数据不可用".to_string()
         } else {
             format!("共 {} 个包", self.total)
+        };
+        let upgrade_count = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == PackageStatus::Upgradable)
+            .count();
+        // One primary per screen: when the detail pane shows 安装/升级, the
+        // batch upgrade is no longer the screen's lead action.
+        let detail_primary = self
+            .selected
+            .as_ref()
+            .and_then(|name| self.entries.iter().find(|entry| &entry.name == name))
+            .map(|entry| {
+                entry.installed_version.is_none() || entry.status == PackageStatus::Upgradable
+            })
+            .or_else(|| {
+                self.detail.as_ref().map(|detail| {
+                    detail.entry.installed_version.is_none()
+                        || detail.entry.status == PackageStatus::Upgradable
+                })
+            })
+            .unwrap_or(false);
+        let upgrade_label = if upgrade_count == 0 {
+            "全部升级".to_string()
+        } else {
+            format!("全部升级（{upgrade_count}）")
+        };
+        let upgrade_level = if upgrade_count == 0 || detail_primary {
+            BtnLevel::Secondary
+        } else {
+            BtnLevel::Primary
         };
         let danger = theme.colors.danger;
         let broken_warning = self
@@ -2421,16 +2424,12 @@ impl Render for AppView {
                     return;
                 }
                 cx.stop_propagation();
-                let current = capture_selected.as_ref().and_then(|name| {
-                    capture_entries
-                        .iter()
-                        .position(|entry| &entry.name == name)
-                });
+                let current = capture_selected
+                    .as_ref()
+                    .and_then(|name| capture_entries.iter().position(|entry| &entry.name == name));
                 let next = if key == "down" {
                     current
-                        .map(|ix| {
-                            (ix + 1).min(capture_entries.len().saturating_sub(1))
-                        })
+                        .map(|ix| (ix + 1).min(capture_entries.len().saturating_sub(1)))
                         .unwrap_or(0)
                 } else {
                     current.map(|ix| ix.saturating_sub(1)).unwrap_or(0)
@@ -2441,227 +2440,302 @@ impl Render for AppView {
                 }
             })
             .child(
-        FocusScope::new(&self.focus)
-            .root()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .bg(bg)
-            .text_color(fg)
-            .child(
-                gpui::div()
+                FocusScope::new(&self.focus)
+                    .root()
+                    .size_full()
                     .flex()
-                    .items_start()
-                    .justify_between()
+                    .flex_col()
                     .gap_4()
+                    .p_6()
+                    .bg(bg)
+                    .text_color(fg)
                     .child(
                         gpui::div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(Heading::h1("APT 图形化包管理器"))
+                            .items_start()
+                            .justify_between()
+                            .gap_4()
                             .child(
                                 gpui::div()
                                     .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(Heading::h1("APT 图形化包管理器")),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_wrap()
                                     .items_center()
+                                    .justify_end()
                                     .gap_2()
                                     .child(
-                                        Badge::new("GPUI 原生界面")
-                                            .tone(Tone::Accent),
+                                        SegmentedControl::new(
+                                            "main-nav",
+                                            main_view_key(self.main_view),
+                                        )
+                                        .segment("packages", "包管理", None)
+                                        .segment("history", "历史", None)
+                                        .segment("files", "文件归属", None)
+                                        .on_change(
+                                            move |value, _, cx| {
+                                                let view = match value.as_ref() {
+                                                    "history" => MainView::History,
+                                                    "files" => MainView::Files,
+                                                    _ => MainView::Packages,
+                                                };
+                                                nav_entity.update(cx, |this, cx| {
+                                                    this.set_main_view(view, cx)
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        level_button("settings", "设置", BtnLevel::Secondary)
+                                            .on_click(move |_, _, cx| {
+                                                settings_entity
+                                                    .update(cx, |this, cx| this.open_settings(cx));
+                                            }),
+                                    )
+                                    .child(
+                                        level_button(
+                                            "theme",
+                                            if is_dark { "浅色" } else { "深色" },
+                                            BtnLevel::Secondary,
+                                        )
+                                        .on_click(move |_, _, cx| Theme::set_mode(next, cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div().when(self.main_view == MainView::Packages, |parent| {
+                            parent.child({
+                                let search_view = this.clone();
+                                gpui::div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        gpui::div()
+                                            .w(search_width)
+                                            .child(SearchInput::new("search", &self.search)),
+                                    )
+                                    .child(
+                                        SegmentedControl::new("view", view_key(self.view))
+                                            .segment("all", "全部", None)
+                                            .segment("installed", "已安装", None)
+                                            .segment("upgradable", "可升级", None)
+                                            .on_change(move |value, _, cx| {
+                                                let view = parse_view(value);
+                                                search_view
+                                                    .update(cx, |this, cx| this.set_view(view, cx));
+                                            }),
                                     )
                                     .child(
                                         gpui::div()
                                             .text_xs()
                                             .text_color(fg_muted)
-                                            .child("第二阶段 · 写操作开发中"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        gpui::div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("settings", "设置")
-                                    .variant(ButtonVariant::Secondary)
-                                    .on_click(move |_, _, cx| {
-                                        settings_entity.update(cx, |this, cx| {
-                                            this.open_settings(cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new(
-                                    "theme",
-                                    if is_dark { "浅色" } else { "深色" },
-                                )
-                                .on_click(move |_, _, cx| Theme::set_mode(next, cx)),
-                            ),
-                    ),
-            )
-            .child({
-                let history_entity = this.clone();
-                let files_entity = this.clone();
-                gpui::div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("open-history", "历史")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(move |_, _, cx| {
-                                history_entity.update(cx, |this, cx| {
-                                    this.set_main_view(MainView::History, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("open-files", "文件归属")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(move |_, _, cx| {
-                                files_entity.update(cx, |this, cx| {
-                                    this.set_main_view(MainView::Files, cx)
-                                });
-                            }),
-                    )
-            })
-            .child({
-                let search_view = this.clone();
-                gpui::div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        gpui::div()
-                            .w(px(SEARCH_WIDTH))
-                            .child(SearchInput::new("search", &self.search)),
-                    )
-                    .child(
-                        SegmentedControl::new("view", view_key(self.view))
-                            .segment("all", "全部", None)
-                            .segment("installed", "已安装", None)
-                            .segment("upgradable", "可升级", None)
-                            .on_change(move |value, _, cx| {
-                                let view = parse_view(value);
-                                search_view.update(cx, |this, cx| {
-                                    this.set_view(view, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        gpui::div()
-                            .text_xs()
-                            .text_color(fg_muted)
-                            .child(count_label),
-                    )
-            })
-            .child({
-                let disabled = self.busy
-                    || self.run.is_some()
-                    || self.preview.is_some();
-                let refresh = this.clone();
-                let upgrade_all = this.clone();
-                let dist_upgrade = this.clone();
-                let autoremove = this.clone();
-                let clean = this.clone();
-                gpui::div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("refresh-sources", "刷新源")
-                            .variant(ButtonVariant::Secondary)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                refresh.update(cx, |this, cx| {
-                                    this.start_run(RunKind::Refresh, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("upgrade-all", "全部升级")
-                            .variant(ButtonVariant::Secondary)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                upgrade_all.update(cx, |this, cx| {
-                                    this.begin_global(
-                                        TxnOp::Upgrade,
-                                        "升级全部可升级包",
-                                        cx,
+                                            .child(count_label),
                                     )
-                                });
-                            }),
+                            })
+                        }),
                     )
                     .child(
-                        Button::new("dist-upgrade", "完整升级")
-                            .variant(ButtonVariant::Outline)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                dist_upgrade.update(cx, |this, cx| {
-                                    this.begin_global(
-                                        TxnOp::DistUpgrade,
-                                        "完整升级（可能增删依赖）",
-                                        cx,
+                        gpui::div().when(self.main_view == MainView::Packages, |parent| {
+                            parent.child({
+                                let disabled =
+                                    self.busy || self.run.is_some() || self.preview.is_some();
+                                let refresh = this.clone();
+                                let upgrade_all = this.clone();
+                                let dist_upgrade = this.clone();
+                                let autoremove = this.clone();
+                                let clean = this.clone();
+                                gpui::div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        level_button("upgrade-all", upgrade_label, upgrade_level)
+                                            .disabled(disabled)
+                                            .on_click(move |_, _, cx| {
+                                                upgrade_all.update(cx, |this, cx| {
+                                                    this.begin_global(
+                                                        TxnOp::Upgrade,
+                                                        "升级全部可升级包",
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
                                     )
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("autoremove", "自动清理")
-                            .variant(ButtonVariant::Outline)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                autoremove.update(cx, |this, cx| {
-                                    this.begin_global(
-                                        TxnOp::AutoRemove,
-                                        "自动移除孤儿依赖",
-                                        cx,
+                                    .child(
+                                        level_button(
+                                            "refresh-sources",
+                                            "刷新源",
+                                            BtnLevel::Secondary,
+                                        )
+                                        .disabled(disabled)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                refresh.update(cx, |this, cx| {
+                                                    this.start_run(RunKind::Refresh, cx)
+                                                });
+                                            },
+                                        ),
                                     )
-                                });
-                            }),
+                                    .child(
+                                        level_button(
+                                            "dist-upgrade",
+                                            "完整升级",
+                                            BtnLevel::Secondary,
+                                        )
+                                        .disabled(disabled)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                dist_upgrade.update(cx, |this, cx| {
+                                                    this.begin_global(
+                                                        TxnOp::DistUpgrade,
+                                                        "完整升级（可能增删依赖）",
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        level_button("autoremove", "自动清理", BtnLevel::Secondary)
+                                            .disabled(disabled)
+                                            .on_click(move |_, _, cx| {
+                                                autoremove.update(cx, |this, cx| {
+                                                    this.begin_global(
+                                                        TxnOp::AutoRemove,
+                                                        "自动移除孤儿依赖",
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .flex()
+                                            .items_center()
+                                            .ml_2()
+                                            .pl_3()
+                                            .border_l_1()
+                                            .border_color(border)
+                                            .child(
+                                                level_button(
+                                                    "clean-cache",
+                                                    "清理缓存",
+                                                    BtnLevel::Secondary,
+                                                )
+                                                .disabled(disabled)
+                                                .on_click(move |_, _, cx| {
+                                                    clean.update(cx, |this, cx| {
+                                                        this.confirm_clean(cx)
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                            })
+                        }),
                     )
-                    .child(
-                        Button::new("clean-cache", "清理缓存")
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                clean.update(cx, |this, cx| this.confirm_clean(cx));
-                            }),
-                    )
-            })
-            .children(calibration_warning)
-            .children(broken_warning)
-            .child(
-                gpui::div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        gpui::div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_list(cx)),
-                    )
-                    .child(
-                        gpui::div()
-                            .id("detail-scroll")
-                            .w(px(DETAIL_WIDTH))
-                            .flex_none()
-                            .min_h_0()
-                            .border_l_1()
-                            .border_color(border)
-                            .overflow_y_scroll()
-                            .child(self.render_detail(cx)),
-                    ),
-            )
-            .children(dialogs)
+                    .children(calibration_warning)
+                    .children(broken_warning)
+                    .child(match self.main_view {
+                        MainView::History => self.render_history_page(cx),
+                        MainView::Files => self.render_files_page(cx),
+                        MainView::Packages => {
+                            if narrow {
+                                if self.selected.is_some() {
+                                    let this = cx.entity();
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .child(panel(
+                                            gpui::div()
+                                                .size_full()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    gpui::div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .border_b_1()
+                                                        .border_color(border)
+                                                        .child(
+                                                            level_button(
+                                                                "back-to-list",
+                                                                "← 返回列表",
+                                                                BtnLevel::Tertiary,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                this.update(cx, |this, cx| {
+                                                                    this.back_to_list(cx)
+                                                                });
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    gpui::div()
+                                                        .id("detail-narrow-scroll")
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .overflow_y_scroll()
+                                                        .child(self.render_detail(cx)),
+                                                ),
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .child(panel(self.render_list(cx), cx))
+                                        .into_any_element()
+                                }
+                            } else {
+                                let split_entity = cx.entity();
+                                gpui::div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        SplitPane::new("pkg-split", Axis::Horizontal, px(260.0))
+                                            .sizes(&self.split_sizes)
+                                            .pane(panel(
+                                                gpui::div()
+                                                    .size_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(self.render_list(cx)),
+                                                cx,
+                                            ))
+                                            .pane(panel(
+                                                gpui::div()
+                                                    .id("detail-wide-scroll")
+                                                    .size_full()
+                                                    .min_h_0()
+                                                    .overflow_y_scroll()
+                                                    .child(self.render_detail(cx)),
+                                                cx,
+                                            ))
+                                            .on_resize(move |sizes, _, cx| {
+                                                let next = sizes.to_vec();
+                                                split_entity.update(cx, |this, cx| {
+                                                    this.split_sizes = next;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element()
+                            }
+                        }
+                    })
+                    .children(dialogs),
             )
     }
 }
@@ -2757,7 +2831,8 @@ fn decode_data_url(url: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-fn format_bytes(bytes: u64) -> String {    if bytes == 0 {
+fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
         return "0 B".into();
     }
     let bytes = bytes as f64;
@@ -2803,10 +2878,13 @@ fn parse_package_action(value: &str) -> Option<PackageAction> {
 }
 
 fn trailing_badges(entry: &PackageEntry) -> AnyElement {
+    let width = if entry.extensions.hold { 132.0 } else { 76.0 };
     gpui::div()
         .flex()
         .items_center()
+        .justify_end()
         .gap_1()
+        .w(px(width))
         .child(status_badge(entry.status))
         .when(entry.extensions.hold, |row| {
             row.child(Badge::new("已锁定").tone(Tone::Warning))
@@ -2814,25 +2892,25 @@ fn trailing_badges(entry: &PackageEntry) -> AnyElement {
         .into_any_element()
 }
 
-fn meta_item(
-    label: &'static str,
-    value: String,
-    cx: &App,
-) -> impl IntoElement {
+fn meta_item(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     gpui::div()
-        .w(px(140.0))
+        .w_full()
         .flex()
-        .flex_col()
-        .gap_0p5()
+        .items_start()
+        .gap_3()
         .child(
             gpui::div()
+                .w(px(110.0))
+                .flex_none()
                 .text_xs()
                 .text_color(theme.colors.fg_subtle)
                 .child(label),
         )
         .child(
             gpui::div()
+                .flex_1()
+                .min_w_0()
                 .text_sm()
                 .text_color(theme.colors.fg)
                 .child(value),
@@ -2875,11 +2953,7 @@ fn homepage_section(homepage: Option<&str>, cx: &App) -> impl IntoElement {
         .child(content)
 }
 
-fn detail_section(
-    label: &'static str,
-    value: String,
-    cx: &App,
-) -> impl IntoElement {
+fn detail_section(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     gpui::div()
         .flex()
@@ -2946,5 +3020,13 @@ fn parse_view_str(value: &str) -> ViewFilter {
         "all" => ViewFilter::All,
         "upgradable" => ViewFilter::Upgradable,
         _ => ViewFilter::Installed,
+    }
+}
+
+fn main_view_key(view: MainView) -> &'static str {
+    match view {
+        MainView::Packages => "packages",
+        MainView::History => "history",
+        MainView::Files => "files",
     }
 }

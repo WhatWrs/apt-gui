@@ -1,6 +1,6 @@
 # apt-gui
 
-面向 Debian / Ubuntu 桌面的 APT 图形化包管理器。
+面向 Debian / Ubuntu 桌面的 APT 图形化包管理器，界面使用 **GPUI + Ely** 原生渲染。
 
 它不是把 `apt install` 包一层按钮，而是围绕**让包管理操作可见、可预览、可回滚、可中断**重新设计交互：写操作先 dry-run 预览，展示分类变更清单和等效 apt 命令，用户确认后才执行；主进程全程普通用户，只有执行段经 polkit 提权。
 
@@ -21,9 +21,10 @@
 | 历史与审计 | `history.log` 解析 + 自建 `audit.jsonl`（FR-08） |
 | 等效命令 | 每个写操作展示等价的命令行写法（FR-12） |
 | 文件归属查询 | `dpkg -L` / `dpkg -S`，只读、零提权、不加锁（FR-14） |
-| 偏好持久化 | 默认视图等 UI 偏好，重启保持（FR-16） |
+| 偏好持久化 | 默认视图、默认主题等 UI 偏好，重启保持（FR-16） |
+| 原生界面 | GPUI 列表/详情/历史/文件归属/设置；浅色/深色主题；窄屏详情全页 |
 
-明确不做的：依赖求解器、直接改 `/var/lib/dpkg/status`、多后端实现（dnf/pacman）、暗色主题、"中断后系统一定干净"的承诺。
+明确不做的：依赖求解器、直接改 `/var/lib/dpkg/status`、多后端实现（dnf/pacman）、"中断后系统一定干净"的承诺。
 
 ---
 
@@ -31,83 +32,80 @@
 
 | 层 | 技术 |
 |---|---|
-| 桌面壳 | Tauri v2 |
-| 前端 | React 18 + TypeScript + Vite |
-| UI | shadcn/ui（Radix）+ Tailwind CSS 4 + lucide-react + sonner |
-| 长列表 | `@tanstack/react-virtual` |
+| 桌面界面 | GPUI（`gpui-pre`）+ Ely GPUI Components |
 | 后端 | Rust（crate `apt-gui`，library `apt_gui_lib`） |
 | 提权 | polkit + `pkexec` + 独立 helper 二进制 |
+| 打包 | `deploy/build-deb.sh`（deb 含主程序、helper、policy、desktop、图标） |
+
+旧的 Tauri / React 前端已经移除；`src-tauri/` 现在只是后端库与 helper 的目录名，不再包含 Tauri 入口。
 
 ---
 
 ## 快速开始
 
-```bash
-npm install                 # 前端依赖
-npm run tauri dev           # 开发运行（Tauri + Vite）
-```
-
-首次使用写操作前，必须先构建并安装 helper，否则提权链路不通：
+构建并运行原生界面：
 
 ```bash
-cd src-tauri && cargo build --bin apt-gui-helper && cd ..
-sudo bash deploy/install-helper.sh src-tauri/target/debug/apt-gui-helper
+cargo build --release --manifest-path gpui-app/Cargo.toml --bin apt-gui-gpui
+./gpui-app/target/release/apt-gui-gpui
 ```
 
-### 构建与回归
+首次使用写操作前，先构建并安装 helper：
 
 ```bash
-cd src-tauri && cargo test          # Rust 全量单测（不含 ignored）
-npx tsc --noEmit                    # TS 类型检查
-npm run build                       # 前端生产构建
-
-npm run tauri build -- --no-bundle      # → src-tauri/target/release/apt-gui
-npm run tauri build -- --bundles deb    # → .../bundle/deb/*.deb
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin apt-gui-helper
+sudo bash deploy/install-helper.sh src-tauri/target/release/apt-gui-helper
 ```
 
-> ⚠️ **不要直接跑 `npm run tauri build`**。`tauri.conf.json` 里 `bundle.targets = "all"`，Linux 上会同时尝试 rpm 和 AppImage——没有 `rpmbuild`、还要联网拉 `linuxdeploy`，结局要么失败要么干等。请显式指定 `--bundles`。
+### 构建 deb
 
-### 已知打包缺口
+```bash
+bash deploy/build-deb.sh
+# → gpui-app/target/deb/apt-gui-gpui_<version>_<arch>.deb
+```
 
-deb 内含 `usr/bin/{apt-gui, apt-gui-helper, bench_read}`，但 **polkit policy 不在包里**，且 `deploy/org.aptgui.policy` 声明的 `exec.path` 是 `/usr/libexec/apt-gui-helper`，与 deb 实际落盘的 `/usr/bin` 不一致。装完 deb 只完成一半，需补跑 `deploy/install-helper.sh`。
+deb 内含主程序、helper、polkit policy、desktop 文件和图标。
 
-结论来自 `dpkg-deb -c` 与源码走查，**未在干净机器上实测安装行为**。
+### 回归
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path gpui-app/Cargo.toml
+```
 
 ---
 
 ## 目录结构
 
 ```text
-src/                      React 前端
-├── App.tsx               主界面：标签页、包列表、详情、状态栏、弹窗编排
-├── components/           FileQueryView / PreviewDialog / LiveRunDialog /
-│                         LockWaitDialog / settings-dialog / ui/*（shadcn）
-├── styles.css            设计系统唯一入口，视觉 token 只改这里
-├── types.ts              与 Rust model.rs 对齐
-└── lib/api.ts            invoke 封装，与 Tauri command 对齐
+gpui-app/                 GPUI 原生界面
+├── src/main.rs           窗口、启动主题、单实例
+├── src/app.rs            列表/详情/历史/文件归属/设置/预览/执行/取消
+├── src/data.rs           DataService：全部走 AptBackend
+└── src/single_instance.rs 用户级 Unix socket 单实例
 
-src-tauri/src/            Rust 后端
-├── commands.rs           Tauri command 层：校验 + spawn_blocking + 事件推送
-├── backend.rs            Backend trait（发行版中立契约）+ 输入校验
-├── apt_backend.rs        AptBackend：apt/dpkg 调用、输出解析、业务编排
-├── priv_proxy.rs         pkexec 拉起 helper、输出回传、run_id 注册
-├── helper.rs             特权 helper：op 白名单、apt 拼装、SIGTERM 转发
-├── index.rs              读路径索引（dpkg status + apt lists 懒加载）
-├── lock.rs               应用级全局事务锁 + 外部 dpkg/apt 锁探测
-├── parser.rs             Debian control 文件解析
-├── txn_parser.rs         apt-get -s 输出解析（变更预览）
-├── history.rs            history.log 解析
-├── audit.rs              审计日志（append-only）
-├── settings.rs           UI 偏好持久化（原子写）
-└── model.rs              前后端共享数据结构与错误类型
+src-tauri/                后端库与 helper（不再含 Tauri 界面）
+├── src/apt_backend.rs    AptBackend：apt/dpkg 调用、解析、业务编排
+├── src/backend.rs        Backend trait（发行版中立契约）+ 输入校验
+├── src/priv_proxy.rs     pkexec 拉起 helper、输出回传、run_id 注册
+├── src/helper.rs         特权 helper：op 白名单、apt 拼装、SIGTERM 转发
+├── src/index.rs          读路径索引（dpkg status + apt lists 懒加载）
+├── src/lock.rs           应用级全局事务锁 + 外部 dpkg/apt 锁探测
+├── src/parser.rs         Debian control 文件解析
+├── src/txn_parser.rs     apt-get -s 输出解析（变更预览）
+├── src/history.rs        history.log 解析
+├── src/audit.rs          审计日志（append-only）
+├── src/settings.rs       UI 偏好持久化（原子写）
+├── src/model.rs          后端数据结构与错误类型
+└── src/bin/              apt-gui-helper / bench_read
 
-deploy/                   polkit policy + helper 安装脚本
+deploy/                   polkit policy、helper 安装、GPUI deb 构建
 doc/                      PRD / 系分 / 各轮方案与验收记录
 ```
 
 ### 三条安全边界
 
-1. **前端不执行系统调用**，所有 apt/dpkg 操作都在 Rust 侧。
+1. **前端不执行系统调用**，所有 apt/dpkg 操作都在 Rust 后端。
 2. **主进程不是 root**，只有 helper 提权；每次执行独立拉起、结束即退出，不常驻、不缓存授权。
 3. **读写路径分离**：读操作零提权；写操作才过 polkit，且只传结构化 `--op` / `--pkg`。
 
@@ -133,6 +131,6 @@ doc/                      PRD / 系分 / 各轮方案与验收记录
 
 ## 当前状态
 
-产品版本 `0.1.0`，PRD v1.9 / 系分 v1.6。已实现 FR-01~12、14、16、17。
+产品版本 `0.1.1`。界面已切换为 GPUI 原生实现，旧的 Tauri / React 前端已删除。
 
-待实机验证的部分（VM 矩阵 E2~E9、FR-14 手工矩阵、UI 观感）和已知技术风险（`TR-08` dpkg 输出跨版本漂移等）统一记录在导览 §9，不在本文件维护——两份"当前状态"必然打架。
+待实机验证的重点：真实 polkit 写操作（安装/卸载/升级/锁定/刷新/取消）、历史与文件页的键盘 Tab 顺序。详细验收记录见 `doc/update-plan/GPUI_MIGRATION-2026-12-08/实际改动.md`。

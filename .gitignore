@@ -1,17 +1,10 @@
 # Rust / Cargo 编译产物（应用项目提交 Cargo.lock 以保证可复现构建）
 /target/
-# 注意：作为应用（含 Tauri 二进制），Cargo.lock 应提交，故不忽略
 
-# Node / 前端构建产物
-node_modules/
-dist/
-build/
-
-# Tauri 产物
+# 后端库 / helper 产物
 src-tauri/target/
-src-tauri/gen/
 
-# GPUI 原生应用产物（第一阶段起）
+# GPUI 原生应用产物
 gpui-app/target/
 
 # 编辑器 / 系统
