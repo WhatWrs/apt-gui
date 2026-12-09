@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=APT 图形化包管理器（GPUI）
+GenericName=Package Manager
+Comment=APT package manager with preview, live output and cancel
+Exec=apt-gui-gpui
+Icon=apt-gui-gpui
+Terminal=false
+Categories=Settings;PackageManager;
+Keywords=apt;package;deb;debian;
+StartupWMClass=apt-gui-gpui

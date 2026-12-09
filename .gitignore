@@ -11,6 +11,9 @@ build/
 src-tauri/target/
 src-tauri/gen/
 
+# GPUI 原生应用产物（第一阶段起）
+gpui-app/target/
+
 # 编辑器 / 系统
 .idea/
 .vscode/

@@ -1,0 +1,17 @@
+[package]
+name = "apt-gui-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "apt-gui-gpui"
+path = "src/main.rs"
+
+[dependencies]
+apt-gui = { path = "../src-tauri" }
+base64 = "0.22"
+ely-gpui-component = { path = "../../Ely-GPUI-Components" }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11"] }
+open = "5"

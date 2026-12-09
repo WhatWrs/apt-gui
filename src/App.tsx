@@ -204,6 +204,7 @@ export default function App() {
   const [settings, setSettingsState] = useState<AppSettings>({
     default_view: "upgradable",
     auth_keep_minutes: 0,
+    default_theme: "dark",
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);

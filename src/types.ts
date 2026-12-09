@@ -252,4 +252,6 @@ export interface AppSettings {
    * 0 = 每次操作都询问；上限 5 由 polkit 自身决定，应用只能提前撤销。
    */
   auth_keep_minutes: number;
+  /** 默认主题；Tauri 界面当前只保留该字段，GPUI 原生界面启动时读取 */
+  default_theme: "dark" | "light";
 }

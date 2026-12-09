@@ -29,10 +29,17 @@ pub struct AppSettings {
     /// F4：授权保持时长（整分钟，0 = 每次询问）。上限 5 由 polkit 126 决定。
     #[serde(default)]
     pub auth_keep_minutes: u8,
+    /// 默认主题：dark | light。GPUI 原生界面启动时读取；Tauri 界面只保留该字段。
+    #[serde(default = "default_theme")]
+    pub default_theme: String,
 }
 
 fn default_view() -> String {
     DEFAULT_VIEW.to_string()
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
 }
 
 impl Default for AppSettings {
@@ -40,6 +47,7 @@ impl Default for AppSettings {
         Self {
             default_view: default_view(),
             auth_keep_minutes: 0,
+            default_theme: default_theme(),
         }
     }
 }

@@ -74,6 +74,7 @@ export function SettingsDialog({
       await onSave({
         default_view: value,
         auth_keep_minutes: keepMinutes,
+        default_theme: draftSettings.default_theme,
       });
       closeDialog();
     } catch (e) {
