@@ -8,6 +8,7 @@
 //! - 危险：卸载用填充 Danger，清除用 Outline；确认弹窗统一填充 Danger。
 //! - 列表/详情 = surface + 1px border，不叠阴影；分组间距 16 > 组内 12/8。
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -24,7 +25,7 @@ use ely_gpui_component::{
     buttons::{Button, ButtonVariant, CopyButton, IconButton, SegmentedControl},
     data_display::{Badge, Tone},
     feedback::{EmptyState, ErrorView},
-    forms::{Choice, Input, InputEvent, SearchInput, Select, TextInput},
+    forms::{Checkbox, Choice, Input, InputEvent, SearchInput, Select, TextInput},
     layout::SplitPane,
     lists::{ListItem, VirtualList},
     motion::Spinner,
@@ -118,6 +119,8 @@ enum BtnLevel {
     Secondary,
     Tertiary,
     Outline,
+    Subtle,
+    Success,
     Danger,
 }
 
@@ -131,6 +134,8 @@ fn level_button(
         BtnLevel::Secondary => ButtonVariant::Secondary,
         BtnLevel::Tertiary => ButtonVariant::Link,
         BtnLevel::Outline => ButtonVariant::Outline,
+        BtnLevel::Subtle => ButtonVariant::Subtle,
+        BtnLevel::Success => ButtonVariant::Success,
         BtnLevel::Danger => ButtonVariant::Danger,
     };
     Button::new(id, label).variant(variant)
@@ -191,6 +196,8 @@ pub struct AppView {
     query: String,
     search_mode: SearchMode,
     selected: Option<String>,
+    batch_mode: bool,
+    batch_selected: BTreeSet<String>,
     detail: Option<PackageDetail>,
     icon: Option<Arc<Image>>,
     detail_loading: bool,
@@ -301,6 +308,8 @@ impl AppView {
             query: String::new(),
             search_mode: SearchMode::Both,
             selected: None,
+            batch_mode: std::env::var_os("APT_GUI_GPUI_BATCH").is_some(),
+            batch_selected: BTreeSet::new(),
             detail: None,
             icon: None,
             detail_loading: false,
@@ -369,6 +378,15 @@ impl AppView {
                         }
                         this.data = Some(data);
                         this.refilter(cx);
+                        if let Ok(spec) = std::env::var("APT_GUI_GPUI_BATCH_SELECT") {
+                            this.batch_mode = true;
+                            for name in spec.split(',') {
+                                let name = name.trim();
+                                if !name.is_empty() {
+                                    this.batch_selected.insert(name.to_string());
+                                }
+                            }
+                        }
                         if let Ok(name) = std::env::var("APT_GUI_GPUI_SELECT") {
                             if !name.trim().is_empty() {
                                 this.select(name, cx);
@@ -389,6 +407,9 @@ impl AppView {
                                 "packages" => this.set_main_view(MainView::Packages, cx),
                                 _ => {}
                             }
+                        }
+                        if std::env::var_os("APT_GUI_GPUI_SETTINGS").is_some() {
+                            this.open_settings(cx);
                         }
                         if let Ok(spec) = std::env::var("APT_GUI_GPUI_FILE_QUERY") {
                             if let Some((mode, query)) = spec.split_once(':') {
@@ -441,6 +462,11 @@ impl AppView {
                     self.detail_loading = false;
                 }
                 self.entries = Rc::new(page.items);
+                if self.batch_mode {
+                    let visible: BTreeSet<String> =
+                        self.entries.iter().map(|entry| entry.name.clone()).collect();
+                    self.batch_selected.retain(|name| visible.contains(name));
+                }
                 self.total = page.total;
                 self.calibration = Some(page.extensions);
                 self.load_error = None;
@@ -536,6 +562,81 @@ impl AppView {
         cx.notify();
     }
 
+    fn toggle_batch_mode(&mut self, cx: &mut Context<Self>) {
+        self.batch_mode = !self.batch_mode;
+        self.batch_selected.clear();
+        cx.notify();
+    }
+
+    fn set_batch_selected(&mut self, name: String, selected: bool, cx: &mut Context<Self>) {
+        if !self.batch_mode {
+            return;
+        }
+        if selected {
+            self.batch_selected.insert(name);
+        } else {
+            self.batch_selected.remove(&name);
+        }
+        cx.notify();
+    }
+
+    fn clear_batch_selection(&mut self, cx: &mut Context<Self>) {
+        self.batch_selected.clear();
+        cx.notify();
+    }
+
+    fn batch_counts(&self) -> (usize, usize) {
+        let mut install = 0;
+        let mut remove = 0;
+        for entry in self.entries.iter() {
+            if !self.batch_selected.contains(&entry.name) {
+                continue;
+            }
+            if entry.installed_version.is_none() {
+                install += 1;
+            } else {
+                remove += 1;
+            }
+        }
+        (install, remove)
+    }
+
+    fn start_batch(&mut self, install: bool, cx: &mut Context<Self>) {
+        if self.busy || self.run.is_some() || self.preview.is_some() {
+            return;
+        }
+        let mut names = Vec::new();
+        for entry in self.entries.iter() {
+            if !self.batch_selected.contains(&entry.name) {
+                continue;
+            }
+            let eligible = if install {
+                entry.installed_version.is_none()
+            } else {
+                entry.installed_version.is_some()
+            };
+            if eligible {
+                names.push(entry.name.clone());
+            }
+        }
+        let action = if install { "安装" } else { "卸载" };
+        if names.is_empty() {
+            self.op_error = Some((
+                format!("批量{action}"),
+                format!("已选包中没有可{action}的包。"),
+            ));
+            cx.notify();
+            return;
+        }
+        let title = format!("批量{action} {} 个包", names.len());
+        let op = if install {
+            TxnOp::Install
+        } else {
+            TxnOp::Remove
+        };
+        self.begin_resolve(op, names, title, cx);
+    }
+
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref() {
             self.settings_draft = data.settings();
@@ -571,6 +672,10 @@ impl AppView {
             return;
         }
         self.main_view = view;
+        if view != MainView::Packages {
+            self.batch_mode = false;
+            self.batch_selected.clear();
+        }
         if view == MainView::Help {
             self.help_scroll
                 .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -1066,6 +1171,76 @@ impl AppView {
         .detach();
     }
 
+    fn render_batch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (install, remove) = self.batch_counts();
+        let selected = self.batch_selected.len();
+        let install_entity = cx.entity();
+        let remove_entity = cx.entity();
+        let clear_entity = cx.entity();
+        let exit_entity = cx.entity();
+        let install_level = if install > 0 {
+            BtnLevel::Primary
+        } else {
+            BtnLevel::Secondary
+        };
+        gpui::div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme.colors.fg)
+                    .child(format!("已选 {selected} 个包")),
+            )
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(theme.colors.fg_muted)
+                    .child(format!("可安装 {install} · 可卸载 {remove}")),
+            )
+            .child(
+                level_button(
+                    "batch-install",
+                    format!("批量安装（{install}）"),
+                    install_level,
+                )
+                .disabled(install == 0)
+                .on_click(move |_, _, cx| {
+                    install_entity.update(cx, |this, cx| this.start_batch(true, cx));
+                }),
+            )
+            .child(
+                level_button(
+                    "batch-remove",
+                    format!("批量卸载（{remove}）"),
+                    BtnLevel::Outline,
+                )
+                .disabled(remove == 0)
+                .on_click(move |_, _, cx| {
+                    remove_entity.update(cx, |this, cx| this.start_batch(false, cx));
+                }),
+            )
+            .child(
+                level_button("batch-clear", "清除选择", BtnLevel::Secondary)
+                    .size(ControlSize::Sm)
+                    .disabled(selected == 0)
+                    .on_click(move |_, _, cx| {
+                        clear_entity.update(cx, |this, cx| this.clear_batch_selection(cx));
+                    }),
+            )
+            .child(
+                level_button("batch-exit", "退出批量", BtnLevel::Secondary)
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        exit_entity.update(cx, |this, cx| this.toggle_batch_mode(cx));
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         if self.loading {
@@ -1123,6 +1298,9 @@ impl AppView {
         let key_selected = selected.clone();
         let key_this = this.clone();
         let accent = theme.colors.accent;
+        let batch_mode = self.batch_mode;
+        let batch_selected = self.batch_selected.clone();
+        let batch_entity = this.clone();
         gpui::div()
             .id("pkg-list-focus")
             .track_focus(&self.list_focus)
@@ -1161,6 +1339,23 @@ impl AppView {
                         let is_selected = selected.as_deref() == Some(name.as_str());
                         let update = this.clone();
                         let focus = list_focus.clone();
+                        let check = batch_mode.then(|| {
+                            let check_name = name.clone();
+                            let check_entity = batch_entity.clone();
+                            Checkbox::new(
+                                format!("batch-check-{name}"),
+                                batch_selected.contains(&name),
+                            )
+                            .on_change(move |selected, _, cx| {
+                                check_entity.update(cx, |this, cx| {
+                                    this.set_batch_selected(
+                                        check_name.clone(),
+                                        selected,
+                                        cx,
+                                    );
+                                });
+                            })
+                        });
                         let item = ListItem::new(entry.name.clone(), entry.name.clone())
                             .description(format!(
                                 "{} · {}",
@@ -1174,6 +1369,11 @@ impl AppView {
                                 let name = name.clone();
                                 update.update(cx, |this, cx| this.select(name, cx));
                             });
+                        let item = if let Some(check) = check {
+                            item.leading(check)
+                        } else {
+                            item
+                        };
                         gpui::div()
                             .w_full()
                             .border_l_2()
@@ -2885,15 +3085,18 @@ impl Render for AppView {
                         }),
                     )
                     .child(
-                        gpui::div().when(self.main_view == MainView::Packages, |parent| {
-                            parent.child({
-                                let disabled =
-                                    self.busy || self.run.is_some() || self.preview.is_some();
-                                let refresh = this.clone();
-                                let upgrade_all = this.clone();
-                                let dist_upgrade = this.clone();
-                                let autoremove = this.clone();
-                                let clean = this.clone();
+                        gpui::div().when(
+                            self.main_view == MainView::Packages && !self.batch_mode,
+                            |parent| {
+                                parent.child({
+                                    let disabled =
+                                        self.busy || self.run.is_some() || self.preview.is_some();
+                                    let refresh = this.clone();
+                                    let upgrade_all = this.clone();
+                                    let dist_upgrade = this.clone();
+                                    let autoremove = this.clone();
+                                    let clean = this.clone();
+                                    let batch_toggle = this.clone();
                                 gpui::div()
                                     .flex()
                                     .flex_wrap()
@@ -2916,7 +3119,7 @@ impl Render for AppView {
                                         level_button(
                                             "refresh-sources",
                                             "刷新源",
-                                            BtnLevel::Secondary,
+                                            BtnLevel::Success,
                                         )
                                         .disabled(disabled)
                                         .on_click(
@@ -2947,7 +3150,7 @@ impl Render for AppView {
                                         ),
                                     )
                                     .child(
-                                        level_button("autoremove", "自动清理", BtnLevel::Secondary)
+                                        level_button("autoremove", "自动清理", BtnLevel::Danger)
                                             .disabled(disabled)
                                             .on_click(move |_, _, cx| {
                                                 autoremove.update(cx, |this, cx| {
@@ -2971,7 +3174,7 @@ impl Render for AppView {
                                                 level_button(
                                                     "clean-cache",
                                                     "清理缓存",
-                                                    BtnLevel::Secondary,
+                                                    BtnLevel::Subtle,
                                                 )
                                                 .disabled(disabled)
                                                 .on_click(move |_, _, cx| {
@@ -2981,9 +3184,26 @@ impl Render for AppView {
                                                 }),
                                             ),
                                     )
+                                    .child(
+                                        level_button(
+                                            "batch-toggle",
+                                            "批量选择",
+                                            BtnLevel::Outline,
+                                        )
+                                        .disabled(disabled)
+                                        .on_click(move |_, _, cx| {
+                                            batch_toggle.update(cx, |this, cx| {
+                                                this.toggle_batch_mode(cx)
+                                            });
+                                        }),
+                                    )
                             })
                         }),
                     )
+                    .child(gpui::div().when(
+                        self.main_view == MainView::Packages && self.batch_mode,
+                        |parent| parent.child(self.render_batch_bar(cx)),
+                    ))
                     .children(calibration_warning)
                     .children(broken_warning)
                     .child(match self.main_view {
