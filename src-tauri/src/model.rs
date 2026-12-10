@@ -74,6 +74,18 @@ pub struct PackageDetail {
     pub homepage: Option<String>,
     /// 完整描述（首行 summary + 多行体）
     pub description: Option<String>,
+    /// 二进制包架构（apt-cache show 的 Architecture）
+    pub architecture: Option<String>,
+    /// 包优先级（apt-cache show 的 Priority）
+    pub priority: Option<String>,
+    /// 源码包名（apt-cache show 的 Source，去掉版本约束）
+    pub source_package: Option<String>,
+    /// 包标签（apt-cache show 的 Tag，逗号/多行拆开）
+    pub tags: Vec<String>,
+    /// 下载大小（apt-cache show 的 Size，字节）
+    pub download_size: Option<u64>,
+    /// 仓库来源（apt-cache policy 的候选来源行，如 `trixie/main amd64`）
+    pub repository_sources: Vec<String>,
     /// apt 专有语义（hold / auto_marked）归入扩展字段，遵循 NFR-10
     pub extensions: DetailExtensions,
 }

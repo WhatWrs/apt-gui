@@ -1,14 +1,15 @@
 [package]
 name = "apt-gui"
-version = "0.1.1"
+version.workspace = true
 description = "APT 后端库与提权 helper（供 GPUI 前端复用）"
-edition = "2021"
+edition.workspace = true
 
 [dependencies]
 # F4：调用 polkit 的临时授权枚举/撤销接口（系统总线）。
 zbus = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 # US-UIR-05b：helper 需要 kill(2) 向 apt 子进程组发送 SIGTERM。
 # 仅此一处使用，不引入 nix 等更重的抽象。
 libc = "0.2"

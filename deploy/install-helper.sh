@@ -10,10 +10,10 @@
 # 用法：
 #   sudo bash deploy/install-helper.sh [HELPER_BIN]
 #
-#   HELPER_BIN 默认取 src-tauri/target/release/apt-gui-helper（release 构建）。
+#   HELPER_BIN 默认取 target/release/apt-gui-helper（release 构建）。
 #   开发期可用 debug 构建：
-#     cargo build --manifest-path src-tauri/Cargo.toml --bin apt-gui-helper
-#     sudo bash deploy/install-helper.sh src-tauri/target/debug/apt-gui-helper
+#     cargo build -p apt-gui --bin apt-gui-helper
+#     sudo bash deploy/install-helper.sh target/debug/apt-gui-helper
 #
 # 安全说明：
 #   - helper 以 root 运行，仅接受结构化参数（--op / --pkg），内部白名单拼装 apt 命令。
@@ -22,13 +22,15 @@
 
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 # 目标安装路径
 HELPER_DEST="/usr/libexec/apt-gui-helper"
 POLICY_SRC="$(dirname "$0")/org.aptgui.policy"
 POLICY_DEST="/usr/share/polkit-1/actions/org.aptgui.policy"
 
 # 源 helper 二进制（可覆盖）
-HELPER_SRC="${1:-src-tauri/target/release/apt-gui-helper}"
+HELPER_SRC="${1:-$ROOT/target/release/apt-gui-helper}"
 
 if [[ ! -f "$HELPER_SRC" ]]; then
   echo "错误：找不到 helper 二进制: $HELPER_SRC"

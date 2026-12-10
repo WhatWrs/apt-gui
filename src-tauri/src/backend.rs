@@ -15,6 +15,15 @@ use crate::model::{
     PackageStatus, SourceRefresh, Transaction, TxnOp, WriteError,
 };
 
+/// 搜索字段：包名、描述，或两者。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    Name,
+    Description,
+    #[default]
+    Both,
+}
+
 /// 包名是否合法（防注入白名单）
 ///
 /// apt 包名仅含 `[a-zA-Z0-9+.-]`，且须以字母或数字开头。
@@ -108,10 +117,12 @@ pub enum ViewFilter {
 pub trait Backend: Send + Sync {
     /// 搜索包，返回分页摘要（对应 IF-01）。
     ///
-    /// `query` 为子串匹配（名称或描述）；`filter` 限定安装状态视图。
+    /// `query` 为正则表达式（大小写不敏感）；`mode` 限定匹配包名/描述；
+    /// `filter` 限定安装状态视图。正则无效时返回错误。
     fn search_packages(
         &self,
         query: &str,
+        mode: SearchMode,
         filter: ViewFilter,
         offset: usize,
         limit: usize,

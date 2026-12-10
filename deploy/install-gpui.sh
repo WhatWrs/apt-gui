@@ -14,7 +14,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-/usr}"
 DESTDIR="${DESTDIR:-}"
-BIN="${BIN:-$ROOT/gpui-app/target/release/apt-gui-gpui}"
+BIN="${BIN:-$ROOT/target/release/apt-gui-gpui}"
 DESKTOP="$ROOT/deploy/apt-gui-gpui.desktop"
 ICON="$ROOT/src-tauri/icons/128x128.png"
 

@@ -14,24 +14,24 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use apt_gui_lib::backend::ViewFilter;
+use apt_gui_lib::backend::{SearchMode, ViewFilter};
 use apt_gui_lib::model::{
     BrokenReport, FileOwners, HistoryEntry, ListExtensions, PackageDetail, PackageEntry,
     PackageFiles, PackageStatus, SourceRefresh, Transaction, TxnOp, TxnState, WriteError,
 };
 use apt_gui_lib::settings::AppSettings;
 use ely_gpui_component::{
-    buttons::{Button, ButtonVariant, CopyButton, SegmentedControl},
+    buttons::{Button, ButtonVariant, CopyButton, IconButton, SegmentedControl},
     data_display::{Badge, Tone},
     feedback::{EmptyState, ErrorView},
-    forms::{Input, InputEvent, SearchInput, TextInput},
+    forms::{Choice, Input, InputEvent, SearchInput, Select, TextInput},
     layout::SplitPane,
     lists::{ListItem, VirtualList},
     motion::Spinner,
     overlays::Dialog,
     primitives::{FocusRing, FocusScope, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, Mode, Radius, Theme},
-    typography::Heading,
+    typography::{Heading, SelectableText},
 };
 use gpui::{
     prelude::FluentBuilder, px, AnyElement, App, AppContext, Axis, Context, ElementId, FocusHandle,
@@ -158,6 +158,7 @@ enum MainView {
     Packages,
     History,
     Files,
+    Help,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,7 +169,10 @@ enum FileMode {
 
 enum FileQueryResult {
     Package(PackageFiles),
-    Owners(FileOwners),
+    Owners {
+        owners: FileOwners,
+        details: Vec<(String, Result<PackageDetail, String>)>,
+    },
 }
 
 pub struct AppView {
@@ -179,11 +183,13 @@ pub struct AppView {
     data: Option<DataService>,
     loading: bool,
     load_error: Option<String>,
+    search_error: Option<String>,
     entries: Rc<Vec<PackageEntry>>,
     total: usize,
     calibration: Option<ListExtensions>,
     view: ViewFilter,
     query: String,
+    search_mode: SearchMode,
     selected: Option<String>,
     detail: Option<PackageDetail>,
     icon: Option<Arc<Image>>,
@@ -205,6 +211,13 @@ pub struct AppView {
     history: Option<Vec<HistoryEntry>>,
     history_loading: bool,
     history_error: Option<String>,
+    history_search: gpui::Entity<TextInput>,
+    _history_search_sub: Subscription,
+    history_query: String,
+    history_date_filter: Option<String>,
+    history_type_filter: Option<String>,
+    history_source_filter: Option<String>,
+    help_scroll: ScrollHandle,
     split_sizes: Vec<f32>,
     file_mode: FileMode,
     file_input: gpui::Entity<TextInput>,
@@ -219,8 +232,8 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             TextInput::new(window, cx)
-                .placeholder("搜索包名或描述")
-                .label("搜索包名或描述")
+                .placeholder("搜索包名/描述（支持正则）")
+                .label("搜索包名/描述（支持正则）")
         });
         let sub = cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
             if *event == InputEvent::Changed {
@@ -255,6 +268,18 @@ impl AppView {
                     cx.notify();
                 }
             });
+        let history_search = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("搜索包名/事务 ID/版本")
+                .label("搜索历史记录")
+        });
+        let history_search_sub =
+            cx.subscribe(&history_search, |this: &mut Self, input, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    this.history_query = input.read(cx).text().to_string();
+                    cx.notify();
+                }
+            });
         let view = match std::env::var("APT_GUI_GPUI_VIEW").as_deref() {
             Ok("all") => ViewFilter::All,
             Ok("upgradable") => ViewFilter::Upgradable,
@@ -268,11 +293,13 @@ impl AppView {
             data: None,
             loading: true,
             load_error: None,
+            search_error: None,
             entries: Rc::new(Vec::new()),
             total: 0,
             calibration: None,
             view,
             query: String::new(),
+            search_mode: SearchMode::Both,
             selected: None,
             detail: None,
             icon: None,
@@ -294,6 +321,13 @@ impl AppView {
             history: None,
             history_loading: false,
             history_error: None,
+            history_search,
+            _history_search_sub: history_search_sub,
+            history_query: String::new(),
+            history_date_filter: None,
+            history_type_filter: None,
+            history_source_filter: None,
+            help_scroll: ScrollHandle::new(),
             split_sizes: vec![0.62, 0.38],
             file_mode: FileMode::Package,
             file_input,
@@ -310,6 +344,7 @@ impl AppView {
     fn start_load(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.load_error = None;
+        self.search_error = None;
         self.entries = Rc::new(Vec::new());
         self.total = 0;
         self.calibration = None;
@@ -350,6 +385,8 @@ impl AppView {
                             match main.as_str() {
                                 "history" => this.set_main_view(MainView::History, cx),
                                 "files" => this.set_main_view(MainView::Files, cx),
+                                "help" => this.set_main_view(MainView::Help, cx),
+                                "packages" => this.set_main_view(MainView::Packages, cx),
                                 _ => {}
                             }
                         }
@@ -390,7 +427,7 @@ impl AppView {
         };
         self.list_generation += 1;
         self.detail_generation += 1;
-        match data.search(&self.query, self.view) {
+        match data.search(&self.query, self.search_mode, self.view) {
             Ok(page) => {
                 let removed = self
                     .selected
@@ -407,11 +444,12 @@ impl AppView {
                 self.total = page.total;
                 self.calibration = Some(page.extensions);
                 self.load_error = None;
+                self.search_error = None;
             }
             Err(error) => {
                 self.entries = Rc::new(Vec::new());
                 self.total = 0;
-                self.load_error = Some(error);
+                self.search_error = Some(error);
             }
         }
         cx.notify();
@@ -479,6 +517,25 @@ impl AppView {
         self.refilter(cx);
     }
 
+    fn set_search_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
+        if self.search_mode == mode {
+            return;
+        }
+        self.search_mode = mode;
+        self.refilter(cx);
+    }
+
+    fn clear_history_filters(&mut self, cx: &mut Context<Self>) {
+        self.history_query.clear();
+        self.history_date_filter = None;
+        self.history_type_filter = None;
+        self.history_source_filter = None;
+        self.history_search.update(cx, |input, cx| {
+            input.set_text("", cx);
+        });
+        cx.notify();
+    }
+
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref() {
             self.settings_draft = data.settings();
@@ -514,6 +571,10 @@ impl AppView {
             return;
         }
         self.main_view = view;
+        if view == MainView::Help {
+            self.help_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
         if view == MainView::History && self.history.is_none() {
             self.load_history(cx);
         }
@@ -606,7 +667,16 @@ impl AppView {
                         FileMode::Package => {
                             data.package_files(&query).map(FileQueryResult::Package)
                         }
-                        FileMode::Path => data.file_owners(&query).map(FileQueryResult::Owners),
+                        FileMode::Path => data.file_owners(&query).map(|owners| {
+                            let details = owners
+                                .packages
+                                .iter()
+                                .map(|package| {
+                                    (package.clone(), data.detail(package))
+                                })
+                                .collect();
+                            FileQueryResult::Owners { owners, details }
+                        }),
                     }
                 })
                 .await;
@@ -1025,6 +1095,13 @@ impl AppView {
                     .into_any_element(),
             );
         }
+        if let Some(error) = &self.search_error {
+            return centered(
+                ErrorView::new("search-error", IconName::CircleAlert, "搜索表达式无效")
+                    .body(error.clone())
+                    .into_any_element(),
+            );
+        }
         if self.entries.is_empty() {
             let (title, body) = if self.query.trim().is_empty() {
                 ("当前视图没有包", "可以切换到其他视图查看。")
@@ -1276,7 +1353,13 @@ impl AppView {
                         gpui::div()
                             .text_sm()
                             .text_color(theme.colors.fg)
-                            .child(hold_label(hold)),
+                            .child(
+                                SelectableText::new(
+                                    format!("{}-版本锁定", entry.name),
+                                    hold_label(hold),
+                                )
+                                .into_any_element(),
+                            ),
                     )
                     .when(entry.installed_version.is_some(), |row| {
                         row.child(
@@ -1303,45 +1386,16 @@ impl AppView {
                     }),
             );
         let meta = gpui::div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_2()
-            .child(meta_item("可用版本", entry.version.clone(), cx))
-            .child(meta_item(
-                "已安装版本",
-                entry
-                    .installed_version
-                    .clone()
-                    .unwrap_or_else(|| "未安装".into()),
-                cx,
-            ))
-            .child(meta_item("安装后大小（估）", format_size(entry.size), cx))
-            .child(meta_item(
-                "分类",
-                if entry.section.is_empty() {
-                    "—".into()
-                } else {
-                    entry.section.clone()
-                },
-                cx,
-            ))
-            .child(meta_item(
-                "维护者",
-                detail.maintainer.clone().unwrap_or_else(|| "—".into()),
-                cx,
-            ))
-            .child(meta_item(
-                "候选来源",
-                if entry.extensions.candidate_suites.is_empty() {
-                    "—".into()
-                } else {
-                    entry.extensions.candidate_suites.join(", ")
-                },
-                cx,
-            ))
+            .children(detail_meta_rows(detail, cx))
             .child(version_lock);
 
         gpui::div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
@@ -1377,24 +1431,33 @@ impl AppView {
                             .when(entry.extensions.hold, |row| {
                                 row.child(Badge::new("已锁定").tone(Tone::Warning))
                             })
-                            .child(
-                                gpui::div()
-                                    .text_xs()
-                                    .text_color(theme.colors.fg_muted)
-                                    .child(format!("apt-gui · {}", entry.name)),
-                            ),
+                            .when_some(detail.architecture.clone(), |row, arch| {
+                                row.child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(theme.colors.fg_muted)
+                                        .child(arch),
+                                )
+                            }),
                     )
                     .child(self.action_buttons(entry, cx)),
             )
             .child(meta)
             .child(homepage_section(detail.homepage.as_deref(), cx))
             .child(detail_section(
+                &entry.name,
                 "描述",
                 detail.description.clone().unwrap_or_else(|| "—".into()),
                 cx,
             ))
-            .child(detail_section("依赖", join_or_dash(&detail.depends), cx))
             .child(detail_section(
+                &entry.name,
+                "依赖",
+                join_or_dash(&detail.depends),
+                cx,
+            ))
+            .child(detail_section(
+                &entry.name,
                 "被依赖",
                 join_or_dash(&detail.reverse_depends),
                 cx,
@@ -1874,9 +1937,148 @@ impl AppView {
     fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let fg_muted = theme.colors.fg_muted;
-        let fg_subtle = theme.colors.fg_subtle;
         let this = cx.entity();
         let refresh_entity = this.clone();
+        let date_entity = this.clone();
+        let type_entity = this.clone();
+        let source_entity = this.clone();
+        let clear_entity = this.clone();
+        let mut dates: Vec<String> = self
+            .history
+            .as_ref()
+            .map(|history| {
+                history
+                    .iter()
+                    .filter_map(|entry| entry.ts.get(0..10).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        dates.sort();
+        dates.dedup();
+        dates.reverse();
+        let mut date_choices = vec![Choice::new("all", "日期：全部")];
+        date_choices.extend(
+            dates
+                .into_iter()
+                .map(|date| Choice::new(date.clone(), format!("日期：{date}"))),
+        );
+        let type_choices = vec![
+            Choice::new("all", "类型：全部"),
+            Choice::new("install", "类型：安装"),
+            Choice::new("remove", "类型：卸载"),
+            Choice::new("purge", "类型：清除"),
+            Choice::new("upgrade", "类型：升级"),
+            Choice::new("other", "类型：其他"),
+        ];
+        let source_choices = vec![
+            Choice::new("all", "来源：全部"),
+            Choice::new("audit", "来源：审计"),
+            Choice::new("history.log", "来源：history.log"),
+        ];
+        let total = self.history.as_ref().map(|entries| entries.len()).unwrap_or(0);
+        let filtered_count = self
+            .history
+            .as_ref()
+            .map(|history| {
+                history
+                    .iter()
+                    .filter(|entry| {
+                        history_matches(
+                            entry,
+                            &self.history_query,
+                            self.history_date_filter.as_deref(),
+                            self.history_type_filter.as_deref(),
+                            self.history_source_filter.as_deref(),
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let filter_active = !self.history_query.trim().is_empty()
+            || self.history_date_filter.is_some()
+            || self.history_type_filter.is_some()
+            || self.history_source_filter.is_some();
+        let filter_bar = gpui::div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                gpui::div()
+                    .w(px(260.0))
+                    .child(SearchInput::new("history-search", &self.history_search)),
+            )
+            .child(gpui::div().w(px(156.0)).child(
+                Select::new("history-date-filter", date_choices)
+                    .label("日期筛选")
+                    .selected(
+                        self.history_date_filter
+                            .clone()
+                            .unwrap_or_else(|| "all".into()),
+                    )
+                    .on_change(move |value, _, cx| {
+                        let value = value.to_string();
+                        date_entity.update(cx, |this, cx| {
+                            this.history_date_filter =
+                                (value != "all").then_some(value);
+                            cx.notify();
+                        });
+                    }),
+            ))
+            .child(gpui::div().w(px(132.0)).child(
+                Select::new("history-type-filter", type_choices)
+                    .label("事务类型筛选")
+                    .selected(
+                        self.history_type_filter
+                            .clone()
+                            .unwrap_or_else(|| "all".into()),
+                    )
+                    .on_change(move |value, _, cx| {
+                        let value = value.to_string();
+                        type_entity.update(cx, |this, cx| {
+                            this.history_type_filter =
+                                (value != "all").then_some(value);
+                            cx.notify();
+                        });
+                    }),
+            ))
+            .child(gpui::div().w(px(152.0)).child(
+                Select::new("history-source-filter", source_choices)
+                    .label("来源筛选")
+                    .selected(
+                        self.history_source_filter
+                            .clone()
+                            .unwrap_or_else(|| "all".into()),
+                    )
+                    .on_change(move |value, _, cx| {
+                        let value = value.to_string();
+                        source_entity.update(cx, |this, cx| {
+                            this.history_source_filter =
+                                (value != "all").then_some(value);
+                            cx.notify();
+                        });
+                    }),
+            ))
+            .when(filter_active, |row| {
+                row.child(
+                    level_button(
+                        "history-clear-filter",
+                        "清除筛选",
+                        BtnLevel::Secondary,
+                    )
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        clear_entity.update(cx, |this, cx| this.clear_history_filters(cx));
+                    }),
+                )
+            })
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(fg_muted)
+                    .child(format!("匹配 {filtered_count} / 共 {total} 条")),
+            );
+
         let header = gpui::div()
             .flex()
             .items_start()
@@ -1892,7 +2094,10 @@ impl AppView {
                         gpui::div()
                             .text_sm()
                             .text_color(fg_muted)
-                            .child("来自 apt history.log 与本工具审计"),
+                            .child(format!(
+                                "来自 apt history.log 与本工具审计 · 共 {} 条",
+                                self.history.as_ref().map(|entries| entries.len()).unwrap_or(0)
+                            )),
                     ),
             )
             .child(
@@ -1912,78 +2117,62 @@ impl AppView {
                     .into_any_element(),
             )
         } else if let Some(history) = &self.history {
+            let filtered: Vec<&HistoryEntry> = history
+                .iter()
+                .filter(|entry| {
+                    history_matches(
+                        entry,
+                        &self.history_query,
+                        self.history_date_filter.as_deref(),
+                        self.history_type_filter.as_deref(),
+                        self.history_source_filter.as_deref(),
+                    )
+                })
+                .collect();
             if history.is_empty() {
                 centered(
                     EmptyState::new("history-empty", IconName::Search, "暂无历史记录")
                         .body("执行安装、卸载或升级后，这里会出现记录。")
                         .into_any_element(),
                 )
+            } else if filtered.is_empty() {
+                centered(
+                    EmptyState::new(
+                        "history-filter-empty",
+                        IconName::Search,
+                        "没有匹配的历史记录",
+                    )
+                    .body("调整搜索或筛选条件，或点击「清除筛选」。")
+                    .into_any_element(),
+                )
             } else {
-                let rows: Vec<AnyElement> = history
-                    .iter()
-                    .map(|entry| {
-                        let audit_txn = entry.source == "audit" && entry.pkg.starts_with("txn-");
-                        let title = format!(
-                            "{} · {}",
-                            action_label(&entry.op),
-                            if audit_txn {
-                                "审计事务"
-                            } else {
-                                &entry.pkg
-                            }
-                        );
-                        let detail = if audit_txn {
-                            entry.pkg.clone()
-                        } else if entry.version.is_empty() {
-                            "—".into()
-                        } else {
-                            entry.version.clone()
-                        };
-                        gpui::div()
-                            .flex()
-                            .justify_between()
-                            .gap_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(theme.colors.border)
-                            .child(
-                                gpui::div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .min_w_0()
-                                    .child(
-                                        gpui::div()
-                                            .text_sm()
-                                            .text_color(theme.colors.fg)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        gpui::div().text_xs().text_color(fg_muted).child(detail),
-                                    ),
-                            )
-                            .child(
-                                gpui::div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap_0p5()
-                                    .child(
-                                        gpui::div()
-                                            .text_xs()
-                                            .text_color(fg_muted)
-                                            .child(entry.ts.clone()),
-                                    )
-                                    .child(
-                                        gpui::div()
-                                            .text_xs()
-                                            .text_color(fg_subtle)
-                                            .child(format!("{} · {}", entry.source, entry.actor)),
-                                    ),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
+                let mut groups: Vec<(String, Vec<(usize, &HistoryEntry)>)> = Vec::new();
+                for (ix, entry) in filtered.into_iter().enumerate() {
+                    let date = entry
+                        .ts
+                        .get(0..10)
+                        .unwrap_or("未知日期")
+                        .to_string();
+                    if groups
+                        .last()
+                        .map(|(current, _)| current != &date)
+                        .unwrap_or(true)
+                    {
+                        groups.push((date, Vec::new()));
+                    }
+                    if let Some((_, entries)) = groups.last_mut() {
+                        entries.push((ix, entry));
+                    }
+                }
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for (date, entries) in groups {
+                    rows.push(history_date_header(&date, entries.len(), cx));
+                    rows.extend(
+                        entries
+                            .into_iter()
+                            .map(|(ix, entry)| history_row(ix, entry, cx)),
+                    );
+                }
                 gpui::div()
                     .id("history-scroll")
                     .flex_1()
@@ -2006,6 +2195,7 @@ impl AppView {
             .flex_col()
             .gap_3()
             .child(header)
+            .child(filter_bar)
             .child(body)
             .into_any_element()
     }
@@ -2110,7 +2300,7 @@ impl AppView {
                         .child(list_or_empty)
                         .into_any_element()
                 }
-                Some(FileQueryResult::Owners(owners)) => {
+                Some(FileQueryResult::Owners { owners, details }) => {
                     let matching: Vec<&String> = owners
                         .packages
                         .iter()
@@ -2170,6 +2360,17 @@ impl AppView {
                                     })),
                             )
                         })
+                        .children(
+                            details
+                                .iter()
+                                .filter(|(name, _)| {
+                                    filter.is_empty()
+                                        || name.to_lowercase().contains(&filter)
+                                })
+                                .map(|(name, result)| {
+                                    owner_detail_card(name, result, cx)
+                                }),
+                        )
                         .into_any_element()
                 }
                 None => centered(
@@ -2235,7 +2436,14 @@ impl AppView {
                     .child(Input::new(&self.file_filter))
                     .into_any_element()
             }))
-            .child(body)
+            .child(
+                gpui::div()
+                    .id("files-results-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -2266,6 +2474,127 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .child(self.render_files(cx)),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_help_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let sections: [(&str, &[(&str, &str)]); 7] = [
+            (
+                "查询软件包",
+                &[
+                    ("apt search <关键字>", "按包名或描述搜索软件包；这里支持正则表达式。"),
+                    ("apt show <包名>", "查看包的版本、维护者、依赖、下载大小和来源。"),
+                    ("apt list --installed", "列出本机已安装的包。"),
+                    ("apt list --upgradable", "列出可升级的包。"),
+                    ("apt-cache policy <包名>", "查看候选版本、已安装版本和仓库优先级。"),
+                ],
+            ),
+            (
+                "dpkg 查询",
+                &[
+                    ("dpkg -l", "列出已安装包及简要状态。"),
+                    ("dpkg -s <包名>", "查看已安装包的状态、版本和依赖。"),
+                    ("dpkg -L <包名>", "列出已安装包登记的文件路径。"),
+                    ("dpkg -S <路径>", "查询某个文件属于哪个已安装包。"),
+                    ("dpkg -c <deb 文件>", "列出本地 deb 包内的文件。"),
+                    ("dpkg -I <deb 文件>", "查看本地 deb 包的元信息。"),
+                ],
+            ),
+            (
+                "安装与卸载",
+                &[
+                    ("apt install <包名>", "安装一个或多个包；可能同时安装依赖。"),
+                    ("apt remove <包名>", "卸载软件，但保留系统级配置文件。"),
+                    ("apt purge <包名>", "卸载软件并删除系统级配置文件。"),
+                ],
+            ),
+            (
+                "升级与清理",
+                &[
+                    ("apt update", "刷新软件源索引，不升级任何包。"),
+                    ("apt upgrade", "升级已安装包，不会为了升级而删除包。"),
+                    ("apt full-upgrade", "允许增删依赖的完整升级，风险高于 upgrade。"),
+                    ("apt autoremove", "删除不再被依赖的自动安装包。"),
+                    ("apt clean", "清空 /var/cache/apt/archives 中的包缓存。"),
+                ],
+            ),
+            (
+                "dpkg 维护",
+                &[
+                    ("dpkg --audit", "检查未完成安装、半配置等异常状态。"),
+                    ("dpkg --configure -a", "配置所有已解包但未配置的包。"),
+                    ("dpkg -i <deb 文件>", "安装本地 deb；不会自动解决依赖，优先用 apt。"),
+                    ("dpkg -r <包名>", "底层卸载，保留配置文件；优先用 apt remove。"),
+                    ("dpkg -P <包名>", "底层彻底清除，配置文件也删除；优先用 apt purge。"),
+                ],
+            ),
+            (
+                "版本锁定",
+                &[
+                    ("apt-mark hold <包名>", "锁定当前版本，普通升级不会改动它。"),
+                    ("apt-mark unhold <包名>", "解除锁定，重新参与升级。"),
+                ],
+            ),
+            (
+                "安全说明",
+                &[
+                    ("sudo <命令>", "在终端执行写操作需要 root；图形界面只在执行阶段用 pkexec 提权。"),
+                    ("先预览再执行", "图形界面的写操作会先展示 dry-run 变更和等效命令，确认后才执行。"),
+                ],
+            ),
+        ];
+
+        gpui::div()
+            .flex_1()
+            .min_h_0()
+            .child(panel(
+                gpui::div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_6()
+                            .pt_6()
+                            .pb_3()
+                            .child(Heading::h2("APT 命令帮助"))
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(theme.colors.fg_muted)
+                                    .child(
+                                        SelectableText::new(
+                                            "help-subtitle",
+                                            "常用 apt / dpkg 命令的中文说明；命令与说明均可选中复制。",
+                                        )
+                                        .into_any_element(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("help-page-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.help_scroll)
+                            .px_6()
+                            .pb_6()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .children(
+                                sections
+                                    .into_iter()
+                                    .map(|(title, rows)| help_section(title, rows, cx)),
+                            ),
+                    ),
                 cx,
             ))
             .into_any_element()
@@ -2307,7 +2636,6 @@ impl Render for AppView {
         } else {
             px(SEARCH_WIDTH)
         };
-        let is_dark = theme.is_dark();
         let bg = theme.colors.bg;
         let fg = theme.colors.fg;
         let fg_muted = theme.colors.fg_muted;
@@ -2318,7 +2646,7 @@ impl Render for AppView {
         let this = cx.entity();
         let settings_entity = this.clone();
         let nav_entity = this.clone();
-        let next = if is_dark { Mode::Light } else { Mode::Dark };
+        let detail_key = self.selected.clone().unwrap_or_else(|| "none".into());
         let calibration_warning = self
             .calibration
             .as_ref()
@@ -2477,11 +2805,13 @@ impl Render for AppView {
                                         .segment("packages", "包管理", None)
                                         .segment("history", "历史", None)
                                         .segment("files", "文件归属", None)
+                                        .segment("help", "帮助", None)
                                         .on_change(
                                             move |value, _, cx| {
                                                 let view = match value.as_ref() {
                                                     "history" => MainView::History,
                                                     "files" => MainView::Files,
+                                                    "help" => MainView::Help,
                                                     _ => MainView::Packages,
                                                 };
                                                 nav_entity.update(cx, |this, cx| {
@@ -2496,14 +2826,6 @@ impl Render for AppView {
                                                 settings_entity
                                                     .update(cx, |this, cx| this.open_settings(cx));
                                             }),
-                                    )
-                                    .child(
-                                        level_button(
-                                            "theme",
-                                            if is_dark { "浅色" } else { "深色" },
-                                            BtnLevel::Secondary,
-                                        )
-                                        .on_click(move |_, _, cx| Theme::set_mode(next, cx)),
                                     ),
                             ),
                     )
@@ -2511,6 +2833,7 @@ impl Render for AppView {
                         gpui::div().when(self.main_view == MainView::Packages, |parent| {
                             parent.child({
                                 let search_view = this.clone();
+                                let search_mode_entity = this.clone();
                                 gpui::div()
                                     .flex()
                                     .flex_wrap()
@@ -2520,6 +2843,26 @@ impl Render for AppView {
                                         gpui::div()
                                             .w(search_width)
                                             .child(SearchInput::new("search", &self.search)),
+                                    )
+                                    .child(
+                                        gpui::div().w(px(132.0)).child(
+                                            Select::new(
+                                                "search-mode",
+                                                [
+                                                    Choice::new("both", "包名+描述"),
+                                                    Choice::new("name", "包名"),
+                                                    Choice::new("description", "描述"),
+                                                ],
+                                            )
+                                            .label("搜索字段")
+                                            .selected(search_mode_key(self.search_mode))
+                                            .on_change(move |value, _, cx| {
+                                                let mode = parse_search_mode(value);
+                                                search_mode_entity.update(cx, |this, cx| {
+                                                    this.set_search_mode(mode, cx)
+                                                });
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         SegmentedControl::new("view", view_key(self.view))
@@ -2646,6 +2989,7 @@ impl Render for AppView {
                     .child(match self.main_view {
                         MainView::History => self.render_history_page(cx),
                         MainView::Files => self.render_files_page(cx),
+                        MainView::Help => self.render_help_page(cx),
                         MainView::Packages => {
                             if narrow {
                                 if self.selected.is_some() {
@@ -2681,7 +3025,9 @@ impl Render for AppView {
                                                 )
                                                 .child(
                                                     gpui::div()
-                                                        .id("detail-narrow-scroll")
+                                                        .id(format!(
+                                                            "detail-narrow-scroll-{detail_key}"
+                                                        ))
                                                         .flex_1()
                                                         .min_h_0()
                                                         .overflow_y_scroll()
@@ -2704,6 +3050,7 @@ impl Render for AppView {
                                     .min_h_0()
                                     .child(
                                         SplitPane::new("pkg-split", Axis::Horizontal, px(260.0))
+                                            .edges()
                                             .sizes(&self.split_sizes)
                                             .pane(panel(
                                                 gpui::div()
@@ -2716,7 +3063,9 @@ impl Render for AppView {
                                             ))
                                             .pane(panel(
                                                 gpui::div()
-                                                    .id("detail-wide-scroll")
+                                                    .id(format!(
+                                                        "detail-wide-scroll-{detail_key}"
+                                                    ))
                                                     .size_full()
                                                     .min_h_0()
                                                     .overflow_y_scroll()
@@ -2892,7 +3241,549 @@ fn trailing_badges(entry: &PackageEntry) -> AnyElement {
         .into_any_element()
 }
 
-fn meta_item(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+fn history_matches(
+    entry: &HistoryEntry,
+    query: &str,
+    date: Option<&str>,
+    op: Option<&str>,
+    source: Option<&str>,
+) -> bool {
+    if let Some(date) = date {
+        if !entry.ts.starts_with(date) {
+            return false;
+        }
+    }
+    if let Some(source) = source {
+        if entry.source != source {
+            return false;
+        }
+    }
+    if let Some(op) = op {
+        let matches = match op {
+            "other" => !matches!(
+                entry.op.as_str(),
+                "install" | "remove" | "purge" | "upgrade"
+            ),
+            _ => entry.op == op,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    [
+        entry.pkg.as_str(),
+        entry.version.as_str(),
+        entry.ts.as_str(),
+        entry.source.as_str(),
+        entry.actor.as_str(),
+        entry.op.as_str(),
+        action_label(&entry.op),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(&query))
+}
+
+fn history_row(ix: usize, entry: &HistoryEntry, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let audit_txn = entry.source == "audit" && entry.pkg.starts_with("txn-");
+    let title = if audit_txn {
+        "审计事务".to_string()
+    } else {
+        entry.pkg.clone()
+    };
+    let detail = if audit_txn {
+        entry.pkg.clone()
+    } else if entry.version.is_empty() {
+        "—".into()
+    } else {
+        entry.version.clone()
+    };
+    let tone = match entry.op.as_str() {
+        "install" => Tone::Success,
+        "remove" | "purge" => Tone::Danger,
+        "upgrade" => Tone::Accent,
+        _ => Tone::Neutral,
+    };
+    gpui::div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .py_2()
+        .border_b_1()
+        .border_color(theme.colors.border)
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Badge::new(action_label(&entry.op)).tone(tone)),
+        )
+        .child(
+            gpui::div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(theme.colors.fg)
+                        .child(
+                            SelectableText::new(
+                                format!("history-title-{ix}"),
+                                title,
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(theme.colors.fg_muted)
+                        .child(
+                            SelectableText::new(
+                                format!("history-detail-{ix}"),
+                                detail,
+                            )
+                            .into_any_element(),
+                        ),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_0p5()
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(theme.colors.fg_muted)
+                        .child(
+                            SelectableText::new(
+                                format!("history-ts-{ix}"),
+                                entry.ts.clone(),
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(theme.colors.fg_subtle)
+                        .child(
+                            SelectableText::new(
+                                format!("history-source-{ix}"),
+                                format!("{} · {}", entry.source, entry.actor),
+                            )
+                            .into_any_element(),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn history_date_header(date: &str, count: usize, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    gpui::div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pt_3()
+        .pb_1()
+        .child(
+            gpui::div()
+                .text_xs()
+                .text_color(theme.colors.fg_subtle)
+                .child(
+                    SelectableText::new(
+                        format!("history-date-{date}"),
+                        date.to_string(),
+                    )
+                    .into_any_element(),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex_1()
+                .h(px(1.0))
+                .bg(theme.colors.border),
+        )
+        .child(
+            gpui::div()
+                .text_xs()
+                .text_color(theme.colors.fg_subtle)
+                .child(
+                    SelectableText::new(
+                        format!("history-date-count-{date}"),
+                        format!("{count} 条"),
+                    )
+                    .into_any_element(),
+                ),
+        )
+        .into_any_element()
+}
+
+fn help_section(
+    title: &'static str,
+    rows: &'static [(&'static str, &'static str)],
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    gpui::div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(theme.radius(Radius::Lg))
+        .bg(theme.colors.sunken)
+        .p_4()
+        .child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    gpui::div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.colors.fg)
+                        .child(
+                            SelectableText::new(
+                                format!("help-section-{title}"),
+                                title,
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(theme.colors.fg_subtle)
+                        .child(format!("{} 条", rows.len())),
+                ),
+        )
+        .children(rows.iter().map(|(command, description)| {
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_2()
+                .border_b_1()
+                .border_color(theme.colors.border)
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_family(theme.mono_family.clone())
+                                .text_color(theme.colors.fg)
+                                .child(
+                                    SelectableText::new(
+                                        format!("help-cmd-{command}"),
+                                        *command,
+                                    )
+                                    .into_any_element(),
+                                ),
+                        )
+                        .child(CopyButton::new(
+                            format!("help-copy-{command}"),
+                            *command,
+                        )),
+                )
+                .child(
+                    gpui::div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(theme.colors.fg_muted)
+                        .child(
+                            SelectableText::new(
+                                format!("help-desc-{command}"),
+                                *description,
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+fn owner_detail_card(
+    name: &str,
+    result: &Result<PackageDetail, String>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    match result {
+        Ok(detail) => {
+            let entry = &detail.entry;
+            gpui::div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(theme.radius(Radius::Lg))
+                .border_1()
+                .border_color(theme.colors.border)
+                .bg(theme.colors.surface)
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Heading::h3(entry.name.clone()))
+                        .child(CopyButton::new(
+                            format!("owner-copy-{name}"),
+                            entry.name.clone(),
+                        )),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(status_badge(entry.status))
+                        .when(entry.extensions.hold, |row| {
+                            row.child(Badge::new("已锁定").tone(Tone::Warning))
+                        })
+                        .when_some(detail.architecture.clone(), |row, arch| {
+                            row.child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(theme.colors.fg_muted)
+                                    .child(arch),
+                            )
+                        }),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(detail_meta_rows(detail, cx))
+                        .child(meta_item(
+                            &entry.name,
+                            "版本锁定",
+                            hold_label(detail.extensions.hold),
+                            cx,
+                        )),
+                )
+                .child(homepage_section(detail.homepage.as_deref(), cx))
+                .child(detail_section(
+                    &entry.name,
+                    "描述",
+                    detail
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| "—".into()),
+                    cx,
+                ))
+                .child(detail_section(
+                    &entry.name,
+                    "依赖",
+                    join_or_dash(&detail.depends),
+                    cx,
+                ))
+                .child(detail_section(
+                    &entry.name,
+                    "被依赖",
+                    join_or_dash(&detail.reverse_depends),
+                    cx,
+                ))
+                .into_any_element()
+        }
+        Err(error) => gpui::div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_4()
+            .rounded(theme.radius(Radius::Lg))
+            .border_1()
+            .border_color(theme.colors.danger)
+            .bg(theme.colors.danger_subtle)
+            .child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(theme.colors.danger)
+                    .child(format!("「{name}」详情加载失败")),
+            )
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(theme.colors.fg_muted)
+                    .child(error.clone()),
+            )
+            .into_any_element(),
+    }
+}
+
+fn software_source_item(
+    id_prefix: &str,
+    sources: &[String],
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let value = join_or_dash(sources);
+    let url = sources.iter().find_map(|source| source_url(source));
+    gpui::div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap_3()
+        .child(
+            gpui::div()
+                .w(px(110.0))
+                .flex_none()
+                .text_xs()
+                .text_color(theme.colors.fg_subtle)
+                .child("软件来源"),
+        )
+        .child(
+            gpui::div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(theme.colors.fg)
+                        .child(
+                            SelectableText::new(
+                                format!("{id_prefix}-软件来源"),
+                                value,
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .when_some(url, |row, url| {
+                    row.child(
+                        IconButton::new(format!("open-source-{url}"), IconName::ExternalLink)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .tooltip("打开软件来源")
+                            .on_click(move |_, _, _| {
+                                let _ = open::that(url.clone());
+                            }),
+                    )
+                }),
+        )
+}
+
+/// 从 `APT-Sources` 里取可打开的 http(s) 地址；`mirror+https://...` 去掉前缀。
+fn source_url(source: &str) -> Option<String> {
+    let token = source.split_whitespace().next()?;
+    let url = token.strip_prefix("mirror+").unwrap_or(token);
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn detail_meta_rows(detail: &PackageDetail, cx: &App) -> Vec<AnyElement> {
+    let entry = &detail.entry;
+    let prefix = entry.name.as_str();
+    vec![
+        meta_item(prefix, "可用版本", entry.version.clone(), cx).into_any_element(),
+        meta_item(
+            prefix,
+            "已安装版本",
+            entry
+                .installed_version
+                .clone()
+                .unwrap_or_else(|| "未安装".into()),
+            cx,
+        )
+        .into_any_element(),
+        meta_item(
+            prefix,
+            "架构",
+            detail
+                .architecture
+                .clone()
+                .unwrap_or_else(|| "—".into()),
+            cx,
+        )
+        .into_any_element(),
+        meta_item(
+            prefix,
+            "优先级",
+            detail.priority.clone().unwrap_or_else(|| "—".into()),
+            cx,
+        )
+        .into_any_element(),
+        meta_item(
+            prefix,
+            "分类",
+            if entry.section.is_empty() {
+                "—".into()
+            } else {
+                entry.section.clone()
+            },
+            cx,
+        )
+        .into_any_element(),
+        meta_item(
+            prefix,
+            "维护者",
+            detail.maintainer.clone().unwrap_or_else(|| "—".into()),
+            cx,
+        )
+        .into_any_element(),
+        meta_item(prefix, "安装后大小（估）", format_size(entry.size), cx)
+            .into_any_element(),
+        meta_item(
+            prefix,
+            "下载大小",
+            detail
+                .download_size
+                .map(format_decimal_bytes)
+                .unwrap_or_else(|| "—".into()),
+            cx,
+        )
+        .into_any_element(),
+        software_source_item(prefix, &detail.repository_sources, cx).into_any_element(),
+        meta_item(
+            prefix,
+            "源码包",
+            detail
+                .source_package
+                .clone()
+                .unwrap_or_else(|| "—".into()),
+            cx,
+        )
+        .into_any_element(),
+        meta_item(prefix, "标签", join_or_dash(&detail.tags), cx).into_any_element(),
+    ]
+}
+
+fn meta_item(
+    id_prefix: &str,
+    label: &'static str,
+    value: String,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     gpui::div()
         .w_full()
@@ -2913,7 +3804,10 @@ fn meta_item(label: &'static str, value: String, cx: &App) -> impl IntoElement {
                 .min_w_0()
                 .text_sm()
                 .text_color(theme.colors.fg)
-                .child(value),
+                .child(
+                    SelectableText::new(format!("{id_prefix}-{label}"), value)
+                        .into_any_element(),
+                ),
         )
 }
 
@@ -2953,9 +3847,15 @@ fn homepage_section(homepage: Option<&str>, cx: &App) -> impl IntoElement {
         .child(content)
 }
 
-fn detail_section(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+fn detail_section(
+    id_prefix: &str,
+    label: &'static str,
+    value: String,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     gpui::div()
+        .w_full()
         .flex()
         .flex_col()
         .gap_1()
@@ -2967,9 +3867,14 @@ fn detail_section(label: &'static str, value: String, cx: &App) -> impl IntoElem
         )
         .child(
             gpui::div()
+                .w_full()
+                .min_w_0()
                 .text_sm()
                 .text_color(theme.colors.fg)
-                .child(value),
+                .child(
+                    SelectableText::new(format!("{id_prefix}-{label}"), value)
+                        .into_any_element(),
+                ),
         )
 }
 
@@ -2977,13 +3882,23 @@ fn format_size(kb: u64) -> String {
     if kb == 0 {
         return "—".into();
     }
-    let bytes = kb as f64 * 1024.0;
-    if bytes < 1024.0 * 1024.0 {
-        format!("{:.0} KB", bytes / 1024.0)
-    } else if bytes < 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+    format_decimal_bytes(kb.saturating_mul(1024))
+}
+
+/// 十进制单位，与 `apt show` 的 kB/MB 展示一致。
+fn format_decimal_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".into();
+    }
+    let bytes = bytes as f64;
+    if bytes < 1000.0 {
+        format!("{bytes:.0} B")
+    } else if bytes < 1_000_000.0 {
+        format!("{:.0} kB", bytes / 1000.0)
+    } else if bytes < 1_000_000_000.0 {
+        format!("{:.1} MB", bytes / 1_000_000.0)
     } else {
-        format!("{:.2} GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        format!("{:.2} GB", bytes / 1_000_000_000.0)
     }
 }
 
@@ -3023,10 +3938,27 @@ fn parse_view_str(value: &str) -> ViewFilter {
     }
 }
 
+fn search_mode_key(mode: SearchMode) -> &'static str {
+    match mode {
+        SearchMode::Name => "name",
+        SearchMode::Description => "description",
+        SearchMode::Both => "both",
+    }
+}
+
+fn parse_search_mode(value: &SharedString) -> SearchMode {
+    match value.as_ref() {
+        "name" => SearchMode::Name,
+        "description" => SearchMode::Description,
+        _ => SearchMode::Both,
+    }
+}
+
 fn main_view_key(view: MainView) -> &'static str {
     match view {
         MainView::Packages => "packages",
         MainView::History => "history",
         MainView::Files => "files",
+        MainView::Help => "help",
     }
 }

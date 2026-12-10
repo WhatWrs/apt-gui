@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::apt_query::{AptQuery, UpgradableItem};
-use crate::backend::ViewFilter;
+use crate::backend::{SearchMode, ViewFilter};
 use crate::model::{
     DetailExtensions, EntryExtensions, ListExtensions, PackageDetail, PackageEntry, PackageStatus,
     Page,
@@ -309,9 +309,7 @@ impl PackageIndex {
         self.all.len()
     }
 
-    /// 搜索 + 筛选 + 分页（对应 IF-01 search_packages）
-    ///
-    /// `query` 空串 = 全量列表；否则子串匹配名称或摘要（不区分大小写）。
+    /// 搜索 + 筛选 + 分页（兼容旧调用；默认包名+描述，正则无效时返回空页）。
     pub fn search(
         &self,
         query: &str,
@@ -319,23 +317,58 @@ impl PackageIndex {
         offset: usize,
         limit: usize,
     ) -> Page<PackageEntry> {
-        let q = query.trim().to_lowercase();
+        self.search_with_mode(query, SearchMode::Both, filter, offset, limit)
+            .unwrap_or_else(|_| Page {
+                items: Vec::new(),
+                total: 0,
+                offset,
+                limit,
+                extensions: self.calibration.clone(),
+            })
+    }
+
+    /// 搜索 + 筛选 + 分页（对应 IF-01 search_packages）。
+    ///
+    /// `query` 空串 = 全量列表；否则按 `mode` 匹配包名/描述。
+    /// 查询按大小写不敏感正则编译；无效正则返回错误。
+    pub fn search_with_mode(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        filter: ViewFilter,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<PackageEntry>, String> {
+        let q = query.trim();
+        let matcher = if q.is_empty() {
+            None
+        } else {
+            Some(
+                regex::RegexBuilder::new(q)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|error| format!("正则表达式无效：{error}"))?,
+            )
+        };
         let matched: Vec<&PackageEntry> = self
             .all
             .iter()
             .filter(|e| filter_match(e.entry.status, filter))
             .filter(|e| {
-                if q.is_empty() {
+                let Some(matcher) = &matcher else {
                     return true;
+                };
+                let in_name = matcher.is_match(&e.entry.name);
+                let in_description = e
+                    .entry
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| matcher.is_match(summary));
+                match mode {
+                    SearchMode::Name => in_name,
+                    SearchMode::Description => in_description,
+                    SearchMode::Both => in_name || in_description,
                 }
-                e.entry.name.to_lowercase().contains(&q)
-                    || e
-                        .entry
-                        .summary
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q)
             })
             .map(|e| &e.entry)
             .collect();
@@ -348,13 +381,13 @@ impl PackageIndex {
             .cloned()
             .collect();
 
-        Page {
+        Ok(Page {
             items,
             total,
             offset,
             limit,
             extensions: self.calibration.clone(),
-        }
+        })
     }
 
     /// 取包详情（对应 IF-02 get_package_detail）
@@ -383,6 +416,12 @@ impl PackageIndex {
             maintainer: idx.raw.maintainer.clone(),
             homepage: idx.raw.homepage.clone(),
             description: idx.raw.summary.clone(),
+            architecture: None,
+            priority: None,
+            source_package: None,
+            tags: Vec::new(),
+            download_size: None,
+            repository_sources: Vec::new(),
             extensions,
         })
     }
@@ -986,5 +1025,35 @@ mod tests {
         assert_eq!(entry.status, PackageStatus::Installed);
         // 展示的已装版本仍必须是真实的 i386 版本
         assert_eq!(entry.installed_version.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn search_mode_and_regex_filter_fields() {
+        let lists = vec![
+            list_pkg("gedit", "1.0", "text editor"),
+            list_pkg("vim", "2.0", "vi improved editor"),
+        ];
+        let idx = PackageIndex::from_raw(vec![], lists);
+
+        let by_name = idx
+            .search_with_mode("edit", SearchMode::Name, ViewFilter::All, 0, 10)
+            .unwrap();
+        assert_eq!(by_name.total, 1);
+        assert_eq!(by_name.items[0].name, "gedit");
+
+        let by_description = idx
+            .search_with_mode("editor", SearchMode::Description, ViewFilter::All, 0, 10)
+            .unwrap();
+        assert_eq!(by_description.total, 2);
+
+        let by_regex = idx
+            .search_with_mode("^g.*t$", SearchMode::Name, ViewFilter::All, 0, 10)
+            .unwrap();
+        assert_eq!(by_regex.total, 1);
+        assert_eq!(by_regex.items[0].name, "gedit");
+
+        assert!(idx
+            .search_with_mode("[", SearchMode::Both, ViewFilter::All, 0, 10)
+            .is_err());
     }
 }

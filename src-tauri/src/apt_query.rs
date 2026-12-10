@@ -321,6 +321,182 @@ pub fn lists_available(lists_dir: &str) -> bool {
         .any(|e| e.file_name().to_string_lossy().ends_with("_Packages"))
 }
 
+/// `apt-cache show` / `apt-cache policy` 补充出的详情字段。
+#[derive(Debug, Clone, Default)]
+pub struct PackageShowInfo {
+    pub architecture: Option<String>,
+    pub priority: Option<String>,
+    pub source_package: Option<String>,
+    pub tags: Vec<String>,
+    pub download_size: Option<u64>,
+    pub description: Option<String>,
+    pub repository_sources: Vec<String>,
+}
+
+/// 读一个包的 `apt-cache show` 字段，并用 `apt-cache policy` 补仓库来源。
+///
+/// 全部只读、零提权；`apt-cache` 输出按 Debian control stanza 解析。
+pub fn show_package(name: &str, version: &str) -> Result<PackageShowInfo, String> {
+    let text = run_command("apt-cache", &["show", name])?;
+    let stanzas = parse_control_stanzas(&text);
+    let stanza = stanzas
+        .iter()
+        .find(|fields| fields.get("Version").is_some_and(|v| v == version))
+        .or_else(|| stanzas.first())
+        .ok_or_else(|| format!("apt-cache show 没有返回 {name} 的字段"))?;
+
+    let get = |key: &str| {
+        stanza
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+
+    let tags = stanza
+        .get("Tag")
+        .map(|raw| {
+            raw.split(|c| c == ',' || c == '\n')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let description = stanza
+        .get("Description-en")
+        .or_else(|| stanza.get("Description"))
+        .map(|raw| format_description(raw));
+
+    let repository_sources = apt_show_sources(name).unwrap_or_else(|_| {
+        run_command("apt-cache", &["policy", name])
+            .map(|out| parse_policy_sources(&out))
+            .unwrap_or_default()
+    });
+
+    Ok(PackageShowInfo {
+        architecture: get("Architecture"),
+        priority: get("Priority"),
+        source_package: get("Source")
+            .and_then(|source| source.split_whitespace().next().map(str::to_string)),
+        tags,
+        download_size: get("Size").and_then(|size| size.parse().ok()),
+        description,
+        repository_sources,
+    })
+}
+
+/// 读 `apt show` 的 `APT-Sources`，保留 apt 的原始来源文本。
+fn apt_show_sources(name: &str) -> Result<Vec<String>, String> {
+    let text = run_command("apt", &["show", name])?;
+    let stanzas = parse_control_stanzas(&text);
+    let raw = stanzas
+        .first()
+        .and_then(|fields| fields.get("APT-Sources"))
+        .map(String::as_str)
+        .unwrap_or("");
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// 把 Debian control 输出拆成多个 stanza；续行并入上一个字段。
+fn parse_control_stanzas(text: &str) -> Vec<HashMap<String, String>> {
+    let mut stanzas = Vec::new();
+    let mut current: HashMap<String, String> = HashMap::new();
+    let mut field: Option<String> = None;
+
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                stanzas.push(std::mem::take(&mut current));
+            }
+            field = None;
+            continue;
+        }
+
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(key) = &field {
+                let entry = current.entry(key.clone()).or_default();
+                if !entry.is_empty() {
+                    entry.push('\n');
+                }
+                entry.push_str(line.trim_start());
+            }
+            continue;
+        }
+
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().to_string();
+            let value = value.trim_start();
+            current
+                .entry(key.clone())
+                .and_modify(|entry| {
+                    if !entry.is_empty() {
+                        entry.push('\n');
+                    }
+                    entry.push_str(value);
+                })
+                .or_insert_with(|| value.to_string());
+            field = Some(key);
+        }
+    }
+
+    if !current.is_empty() {
+        stanzas.push(current);
+    }
+    stanzas
+}
+
+/// Description 字段首行是 summary，续行是正文；中间空一行便于阅读。
+fn format_description(raw: &str) -> String {
+    let mut lines = raw.lines();
+    let summary = lines.next().unwrap_or("").trim();
+    let body = lines
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if body.is_empty() {
+        summary.to_string()
+    } else {
+        format!("{summary}\n\n{body}")
+    }
+}
+
+/// 从 `apt-cache policy` 的候选行提取 `suite/component arch`，去重。
+///
+/// 本地安装但没有仓库候选的包（如手工安装的 deb）只有
+/// `100 /var/lib/dpkg/status`，此时返回该路径作为来源，与 `apt show`
+/// 的 `APT-Sources` 一致。
+fn parse_policy_sources(text: &str) -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut local_status = false;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && parts[0] == "100" && parts[1] == "/var/lib/dpkg/status" {
+            local_status = true;
+            continue;
+        }
+        // 形如 `500 URL trixie/main amd64 Packages`
+        if parts.len() < 5 || parts[0] != "500" {
+            continue;
+        }
+        let source = format!("{} {}", parts[2], parts[3]);
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    if sources.is_empty() && local_status {
+        sources.push("/var/lib/dpkg/status".into());
+    }
+    sources
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +619,57 @@ mod tests {
             .map(|v| v.eq_ignore_ascii_case("yes"))
             .unwrap_or(false);
         assert!(limited);
+    }
+
+    #[test]
+    fn control_stanzas_select_version_and_join_description() {
+        let text = "Package: jargon-text\nVersion: 4.4.7-4.1\nArchitecture: all\nTag: role::data, made-of::text\nDescription-en: definitive compendium of hacker slang\n This is the Jargon File.\n More body.\n\nPackage: other\nVersion: 1.0\n";
+        let stanzas = parse_control_stanzas(text);
+        assert_eq!(stanzas.len(), 2);
+        let first = &stanzas[0];
+        assert_eq!(first.get("Architecture").map(String::as_str), Some("all"));
+        assert_eq!(
+            first.get("Description-en").map(String::as_str),
+            Some("definitive compendium of hacker slang\nThis is the Jargon File.\nMore body.")
+        );
+        let description = format_description(first.get("Description-en").unwrap());
+        assert!(description.starts_with("definitive compendium"));
+        assert!(description.contains("This is the Jargon File."));
+    }
+
+    #[test]
+    fn policy_sources_keep_suite_and_arch_deduplicated() {
+        let text = "jargon-text:\n\
+            \x20 已安装：(无)\n\
+            \x20 候选： 4.4.7-4.1\n\
+            \x20 版本列表：\n\
+            \x20    4.4.7-4.1 500\n\
+            \x20       500 mirror+https://example/debian trixie/main amd64 Packages\n\
+            \x20       500 mirror+https://example/debian trixie/main i386 Packages\n\
+            \x20       500 mirror+https://example/debian trixie/main amd64 Packages\n";
+        let sources = parse_policy_sources(text);
+        assert_eq!(sources, vec!["trixie/main amd64", "trixie/main i386"]);
+    }
+
+    #[test]
+    fn policy_sources_fall_back_to_local_dpkg_status() {
+        let text = "linuxqq:\n\
+            \x20 已安装：3.2.34-53644\n\
+            \x20 候选： 3.2.34-53644\n\
+            \x20 版本列表：\n\
+            \x20 *** 3.2.34-53644 100\n\
+            \x20       100 /var/lib/dpkg/status\n";
+        let sources = parse_policy_sources(text);
+        assert_eq!(sources, vec!["/var/lib/dpkg/status"]);
+    }
+
+    #[test]
+    fn apt_sources_are_preserved_verbatim() {
+        let text = "Package: nvidia-open\nVersion: 620.70.10-1\nAPT-Sources: https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64  Packages\nDescription: test\n";
+        let stanzas = parse_control_stanzas(text);
+        assert_eq!(
+            stanzas[0].get("APT-Sources").map(String::as_str),
+            Some("https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64  Packages")
+        );
     }
 }

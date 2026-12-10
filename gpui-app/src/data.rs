@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use apt_gui_lib::apt_backend::AptBackend;
 use apt_gui_lib::backend::{
-    Backend, ViewFilter, is_valid_pkg_spec, validate_file_query_path,
+    Backend, SearchMode, ViewFilter, is_valid_pkg_spec, validate_file_query_path,
 };
 use apt_gui_lib::model::{
     BrokenReport, FileOwners, HistoryEntry, PackageDetail, PackageEntry, PackageFiles, Page,
@@ -56,8 +56,14 @@ impl DataService {
     }
 
     /// 搜索 + 视图筛选。第一阶段一次取回全部匹配行，交给虚拟列表渲染。
-    pub fn search(&self, query: &str, view: ViewFilter) -> Result<Page<PackageEntry>, String> {
-        self.backend.search_packages(query, view, 0, usize::MAX)
+    pub fn search(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        view: ViewFilter,
+    ) -> Result<Page<PackageEntry>, String> {
+        self.backend
+            .search_packages(query, mode, view, 0, usize::MAX)
     }
 
     /// 按包名取详情。

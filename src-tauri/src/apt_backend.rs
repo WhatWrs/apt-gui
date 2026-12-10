@@ -20,7 +20,8 @@ use std::sync::{Arc, RwLock};
 use crate::apt_query::{self, AptQueryOutcome};
 use crate::audit::AuditStore;
 use crate::backend::{
-    is_valid_pkg_spec, validate_file_query_path, validate_pkg_names, Backend, ViewFilter,
+    is_valid_pkg_spec, validate_file_query_path, validate_pkg_names, Backend, SearchMode,
+    ViewFilter,
 };
 use crate::history::parse_history_log;
 use crate::icons;
@@ -183,17 +184,47 @@ impl Backend for AptBackend {
     fn search_packages(
         &self,
         query: &str,
+        mode: SearchMode,
         filter: ViewFilter,
         offset: usize,
         limit: usize,
     ) -> Result<Page<PackageEntry>, String> {
-        Ok(self.snapshot().search(query, filter, offset, limit))
+        self.snapshot()
+            .search_with_mode(query, mode, filter, offset, limit)
     }
 
     fn get_package_detail(&self, name: &str) -> Result<PackageDetail, String> {
-        self.snapshot()
+        let mut detail = self
+            .snapshot()
             .detail(name)
-            .ok_or_else(|| format!("未找到包: {name}"))
+            .ok_or_else(|| format!("未找到包: {name}"))?;
+
+        // apt-cache show / policy 是只读补充；失败时保留索引字段，不阻断详情。
+        if let Ok(info) = crate::apt_query::show_package(name, &detail.entry.version) {
+            if let Some(value) = info.architecture {
+                detail.architecture = Some(value);
+            }
+            if let Some(value) = info.priority {
+                detail.priority = Some(value);
+            }
+            if let Some(value) = info.source_package {
+                detail.source_package = Some(value);
+            }
+            if !info.tags.is_empty() {
+                detail.tags = info.tags;
+            }
+            if let Some(value) = info.download_size {
+                detail.download_size = Some(value);
+            }
+            if let Some(value) = info.description.filter(|value| !value.trim().is_empty()) {
+                detail.description = Some(value);
+            }
+            if !info.repository_sources.is_empty() {
+                detail.repository_sources = info.repository_sources;
+            }
+        }
+
+        Ok(detail)
     }
 
     fn package_status(&self, name: &str) -> PackageStatus {

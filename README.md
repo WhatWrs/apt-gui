@@ -46,22 +46,22 @@
 构建并运行原生界面：
 
 ```bash
-cargo build --release --manifest-path gpui-app/Cargo.toml --bin apt-gui-gpui
-./gpui-app/target/release/apt-gui-gpui
+cargo build --release -p apt-gui-gpui
+./target/release/apt-gui-gpui
 ```
 
 首次使用写操作前，先构建并安装 helper：
 
 ```bash
-cargo build --release --manifest-path src-tauri/Cargo.toml --bin apt-gui-helper
-sudo bash deploy/install-helper.sh src-tauri/target/release/apt-gui-helper
+cargo build --release -p apt-gui --bin apt-gui-helper
+sudo bash deploy/install-helper.sh target/release/apt-gui-helper
 ```
 
 ### 构建 deb
 
 ```bash
 bash deploy/build-deb.sh
-# → gpui-app/target/deb/apt-gui-gpui_<version>_<arch>.deb
+# → target/deb/apt-gui-gpui_<version>_<arch>.deb
 ```
 
 deb 内含主程序、helper、polkit policy、desktop 文件和图标。
@@ -69,8 +69,8 @@ deb 内含主程序、helper、polkit policy、desktop 文件和图标。
 ### 回归
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo check --manifest-path gpui-app/Cargo.toml
+cargo test -p apt-gui
+cargo check -p apt-gui-gpui
 ```
 
 ---
@@ -131,6 +131,6 @@ doc/                      PRD / 系分 / 各轮方案与验收记录
 
 ## 当前状态
 
-产品版本 `0.1.1`。界面已切换为 GPUI 原生实现，旧的 Tauri / React 前端已删除。
+产品版本 `0.2.0`。界面已切换为 GPUI 原生实现，旧的 Tauri / React 前端已删除。
 
 待实机验证的重点：真实 polkit 写操作（安装/卸载/升级/锁定/刷新/取消）、历史与文件页的键盘 Tab 顺序。详细验收记录见 `doc/update-plan/GPUI_MIGRATION-2026-12-08/实际改动.md`。

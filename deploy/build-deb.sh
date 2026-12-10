@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 # 构建 GPUI 原生界面的本地 deb 包。
 #
-# 先构建：
-#   cargo build --release --manifest-path gpui-app/Cargo.toml --bin apt-gui-gpui
-#   cargo build --release --manifest-path src-tauri/Cargo.toml --bin apt-gui-helper
+# 先构建（workspace 根目录）：
+#   cargo build --release -p apt-gui-gpui
+#   cargo build --release -p apt-gui --bin apt-gui-helper
 #
 # 然后：
 #   bash deploy/build-deb.sh
 #
-# 产物：gpui-app/target/deb/apt-gui-gpui_<version>_<arch>.deb
+# 产物：target/deb/apt-gui-gpui_<version>_<arch>.deb
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
-OUT="${OUT:-$ROOT/gpui-app/target/deb}"
-BIN="$ROOT/gpui-app/target/release/apt-gui-gpui"
-HELPER="$ROOT/src-tauri/target/release/apt-gui-helper"
+OUT="${OUT:-$ROOT/target/deb}"
+BIN="$ROOT/target/release/apt-gui-gpui"
+HELPER="$ROOT/target/release/apt-gui-helper"
 POLICY="$ROOT/deploy/org.aptgui.policy"
 DESKTOP="$ROOT/deploy/apt-gui-gpui.desktop"
 ICON="$ROOT/src-tauri/icons/128x128.png"
+
+if [[ -z "$VERSION" ]]; then
+  echo "错误：无法从根 Cargo.toml 读取 workspace 版本" >&2
+  exit 1
+fi
 
 if [[ ! -x "$BIN" ]]; then
   echo "错误：缺少 $BIN，先构建 release 主程序" >&2
