@@ -26,11 +26,11 @@ use ely_gpui_component::{
     data_display::{Badge, Tone},
     feedback::{EmptyState, ErrorView},
     forms::{Checkbox, Choice, Input, InputEvent, SearchInput, Select, TextInput},
-    layout::SplitPane,
+    layout::{ScrollArea, SplitPane},
     lists::{ListItem, VirtualList},
     motion::Spinner,
     overlays::Dialog,
-    primitives::{FocusRing, FocusScope, IconName},
+    primitives::{FocusRing, FocusScope, IconName, Tooltip},
     theme::{ActiveTheme, ControlSize, IconSize, Mode, Radius, Theme},
     typography::{Heading, SelectableText},
 };
@@ -117,7 +117,6 @@ enum PackageAction {
 enum BtnLevel {
     Primary,
     Secondary,
-    Tertiary,
     Outline,
     Subtle,
     Success,
@@ -132,13 +131,24 @@ fn level_button(
     let variant = match level {
         BtnLevel::Primary => ButtonVariant::Primary,
         BtnLevel::Secondary => ButtonVariant::Secondary,
-        BtnLevel::Tertiary => ButtonVariant::Link,
         BtnLevel::Outline => ButtonVariant::Outline,
         BtnLevel::Subtle => ButtonVariant::Subtle,
         BtnLevel::Success => ButtonVariant::Success,
         BtnLevel::Danger => ButtonVariant::Danger,
     };
     Button::new(id, label).variant(variant)
+}
+
+fn with_tip(
+    id: &'static str,
+    button: Button,
+    tip: &'static str,
+) -> impl IntoElement {
+    gpui::div()
+        .id(id)
+        .flex_none()
+        .child(button)
+        .tooltip(Tooltip::text(tip))
 }
 
 /// A surface card for the list and detail panes: one boundary, one radius.
@@ -1443,7 +1453,8 @@ impl AppView {
             }
             let name = base_name.clone();
             let this = base_this.clone();
-            row = row.child(
+            row = row.child(with_tip(
+                "tip-pkg-remove",
                 level_button("pkg-remove", "卸载", BtnLevel::Danger)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
@@ -1452,10 +1463,12 @@ impl AppView {
                             this.begin_operation(PackageAction::Remove, name, cx)
                         });
                     }),
-            );
+                "卸载软件包，保留系统级配置文件",
+            ));
             let name = base_name.clone();
             let this = base_this.clone();
-            row = row.child(
+            row = row.child(with_tip(
+                "tip-pkg-purge",
                 level_button("pkg-purge", "清除", BtnLevel::Outline)
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
@@ -1464,7 +1477,8 @@ impl AppView {
                             this.begin_operation(PackageAction::Purge, name, cx)
                         });
                     }),
-            );
+                "卸载软件包并删除系统级配置文件",
+            ));
         }
 
         row.into_any_element()
@@ -1643,7 +1657,7 @@ impl AppView {
                     .child(self.action_buttons(entry, cx)),
             )
             .child(meta)
-            .child(homepage_section(detail.homepage.as_deref(), cx))
+            .child(homepage_section(&entry.name, detail.homepage.as_deref(), cx))
             .child(detail_section(
                 &entry.name,
                 "描述",
@@ -2637,11 +2651,10 @@ impl AppView {
                     .into_any_element()
             }))
             .child(
-                gpui::div()
-                    .id("files-results-scroll")
+                ScrollArea::new("files-results-scroll")
+                    .vertical()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .child(body),
             )
             .into_any_element()
@@ -3102,7 +3115,8 @@ impl Render for AppView {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
-                                    .child(
+                                    .child(with_tip(
+                                        "tip-upgrade-all",
                                         level_button("upgrade-all", upgrade_label, upgrade_level)
                                             .disabled(disabled)
                                             .on_click(move |_, _, cx| {
@@ -3114,8 +3128,10 @@ impl Render for AppView {
                                                     )
                                                 });
                                             }),
-                                    )
-                                    .child(
+                                        "升级所有可升级包，不会为了升级删除包",
+                                    ))
+                                    .child(with_tip(
+                                        "tip-refresh-sources",
                                         level_button(
                                             "refresh-sources",
                                             "刷新源",
@@ -3129,8 +3145,10 @@ impl Render for AppView {
                                                 });
                                             },
                                         ),
-                                    )
-                                    .child(
+                                        "重新读取软件源索引，不升级任何包",
+                                    ))
+                                    .child(with_tip(
+                                        "tip-dist-upgrade",
                                         level_button(
                                             "dist-upgrade",
                                             "完整升级",
@@ -3148,8 +3166,10 @@ impl Render for AppView {
                                                 });
                                             },
                                         ),
-                                    )
-                                    .child(
+                                        "允许增删依赖的完整升级，风险高于普通升级",
+                                    ))
+                                    .child(with_tip(
+                                        "tip-autoremove",
                                         level_button("autoremove", "自动清理", BtnLevel::Danger)
                                             .disabled(disabled)
                                             .on_click(move |_, _, cx| {
@@ -3161,7 +3181,8 @@ impl Render for AppView {
                                                     )
                                                 });
                                             }),
-                                    )
+                                        "删除不再被依赖的自动安装包",
+                                    ))
                                     .child(
                                         gpui::div()
                                             .flex()
@@ -3170,7 +3191,8 @@ impl Render for AppView {
                                             .pl_3()
                                             .border_l_1()
                                             .border_color(border)
-                                            .child(
+                                            .child(with_tip(
+                                                "tip-clean-cache",
                                                 level_button(
                                                     "clean-cache",
                                                     "清理缓存",
@@ -3182,9 +3204,11 @@ impl Render for AppView {
                                                         this.confirm_clean(cx)
                                                     });
                                                 }),
-                                            ),
+                                                "清空包缓存，不卸载已安装包",
+                                            )),
                                     )
-                                    .child(
+                                    .child(with_tip(
+                                        "tip-batch-toggle",
                                         level_button(
                                             "batch-toggle",
                                             "批量选择",
@@ -3196,7 +3220,8 @@ impl Render for AppView {
                                                 this.toggle_batch_mode(cx)
                                             });
                                         }),
-                                    )
+                                        "进入批量模式，勾选多个包批量安装或卸载",
+                                    ))
                             })
                         }),
                     )
@@ -3233,9 +3258,10 @@ impl Render for AppView {
                                                         .child(
                                                             level_button(
                                                                 "back-to-list",
-                                                                "← 返回列表",
-                                                                BtnLevel::Tertiary,
+                                                                "返回列表",
+                                                                BtnLevel::Secondary,
                                                             )
+                                                            .icon(IconName::ArrowLeft)
                                                             .on_click(move |_, _, cx| {
                                                                 this.update(cx, |this, cx| {
                                                                     this.back_to_list(cx)
@@ -3244,14 +3270,13 @@ impl Render for AppView {
                                                         ),
                                                 )
                                                 .child(
-                                                    gpui::div()
-                                                        .id(format!(
-                                                            "detail-narrow-scroll-{detail_key}"
-                                                        ))
-                                                        .flex_1()
-                                                        .min_h_0()
-                                                        .overflow_y_scroll()
-                                                        .child(self.render_detail(cx)),
+                                                    ScrollArea::new(format!(
+                                                        "detail-narrow-scroll-{detail_key}"
+                                                    ))
+                                                    .vertical()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .child(self.render_detail(cx)),
                                                 ),
                                             cx,
                                         ))
@@ -3282,14 +3307,13 @@ impl Render for AppView {
                                                 cx,
                                             ))
                                             .pane(panel(
-                                                gpui::div()
-                                                    .id(format!(
-                                                        "detail-wide-scroll-{detail_key}"
-                                                    ))
-                                                    .size_full()
-                                                    .min_h_0()
-                                                    .overflow_y_scroll()
-                                                    .child(self.render_detail(cx)),
+                                                ScrollArea::new(format!(
+                                                    "detail-wide-scroll-{detail_key}"
+                                                ))
+                                                .vertical()
+                                                .size_full()
+                                                .min_h_0()
+                                                .child(self.render_detail(cx)),
                                                 cx,
                                             ))
                                             .on_resize(move |sizes, _, cx| {
@@ -3805,7 +3829,7 @@ fn owner_detail_card(
                             cx,
                         )),
                 )
-                .child(homepage_section(detail.homepage.as_deref(), cx))
+                .child(homepage_section(&entry.name, detail.homepage.as_deref(), cx))
                 .child(detail_section(
                     &entry.name,
                     "描述",
@@ -4031,22 +4055,55 @@ fn meta_item(
         )
 }
 
-fn homepage_section(homepage: Option<&str>, cx: &App) -> impl IntoElement {
+fn homepage_section(
+    id_prefix: &str,
+    homepage: Option<&str>,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let content = match homepage {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
             let url = url.to_string();
-            Button::new("open-homepage", "打开主页")
-                .variant(ButtonVariant::Link)
-                .on_click(move |_, _, _| {
-                    let _ = open::that(url.clone());
-                })
+            let open_url = url.clone();
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(theme.colors.fg)
+                        .child(
+                            SelectableText::new(
+                                format!("{id_prefix}-主页"),
+                                url,
+                            )
+                            .into_any_element(),
+                        ),
+                )
+                .child(
+                    IconButton::new(
+                        format!("open-homepage-{id_prefix}"),
+                        IconName::ExternalLink,
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .size(ControlSize::Sm)
+                    .tooltip("打开主页")
+                    .on_click(move |_, _, _| {
+                        let _ = open::that(open_url.clone());
+                    }),
+                )
                 .into_any_element()
         }
         Some(url) => gpui::div()
             .text_sm()
             .text_color(theme.colors.fg)
-            .child(url.to_string())
+            .child(
+                SelectableText::new(format!("{id_prefix}-主页"), url.to_string())
+                    .into_any_element(),
+            )
             .into_any_element(),
         None => gpui::div()
             .text_sm()
